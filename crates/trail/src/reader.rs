@@ -1,11 +1,11 @@
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use serde::{Deserialize, Serialize};
 
-use crate::errors::{MySqlError, Result};
-use crate::trail::record::TrailRecord;
-use crate::trail::writer::TrailWriter;
+use crate::error::{Result, TrailError};
+use crate::record::TrailRecord;
+use crate::writer::TrailWriter;
 
 /// Persistent progress state for an individual consumer reading from trail files.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -44,7 +44,9 @@ impl ConsumerCursor {
 
     /// Returns the standard path for this consumer's cursor file: `{trail_dir}/consumers/{consumer_id}.json`
     pub fn path(trail_dir: &Path, consumer_id: &str) -> PathBuf {
-        trail_dir.join("consumers").join(format!("{}.json", consumer_id))
+        trail_dir
+            .join("consumers")
+            .join(format!("{}.json", consumer_id))
     }
 
     /// Loads the consumer cursor from disk if it exists.
@@ -54,10 +56,10 @@ impl ConsumerCursor {
             return Ok(None);
         }
         let content = fs::read_to_string(&path).map_err(|e| {
-            MySqlError::CommandError(format!("Failed to read consumer cursor {:?}: {}", path, e))
+            TrailError::Storage(format!("Failed to read consumer cursor {:?}: {}", path, e))
         })?;
         let cursor: ConsumerCursor = serde_json::from_str(&content).map_err(|e| {
-            MySqlError::CommandError(format!(
+            TrailError::Storage(format!(
                 "Failed to parse consumer cursor JSON from {:?}: {}",
                 path, e
             ))
@@ -75,7 +77,7 @@ impl ConsumerCursor {
         let path = Self::path(trail_dir, &self.consumer_id);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| {
-                MySqlError::CommandError(format!(
+                TrailError::Storage(format!(
                     "Failed to create consumer cursor dir {:?}: {}",
                     parent, e
                 ))
@@ -83,27 +85,25 @@ impl ConsumerCursor {
         }
 
         let json_data = serde_json::to_string_pretty(self).map_err(|e| {
-            MySqlError::CommandError(format!("Failed to serialize consumer cursor: {}", e))
+            TrailError::Storage(format!("Failed to serialize consumer cursor: {}", e))
         })?;
 
         let tmp_path = path.with_extension("tmp");
         {
             let mut file = File::create(&tmp_path).map_err(|e| {
-                MySqlError::CommandError(format!(
+                TrailError::Storage(format!(
                     "Failed to create temp cursor file {:?}: {}",
                     tmp_path, e
                 ))
             })?;
-            file.write_all(json_data.as_bytes()).map_err(|e| {
-                MySqlError::CommandError(format!("Failed to write cursor data: {}", e))
-            })?;
-            file.flush().map_err(|e| {
-                MySqlError::CommandError(format!("Failed to flush cursor data: {}", e))
-            })?;
+            file.write_all(json_data.as_bytes())
+                .map_err(|e| TrailError::Storage(format!("Failed to write cursor data: {}", e)))?;
+            file.flush()
+                .map_err(|e| TrailError::Storage(format!("Failed to flush cursor data: {}", e)))?;
         }
 
         fs::rename(&tmp_path, &path).map_err(|e| {
-            MySqlError::CommandError(format!("Failed to atomically rename cursor file: {}", e))
+            TrailError::Storage(format!("Failed to atomically rename cursor file: {}", e))
         })?;
 
         Ok(())
@@ -155,16 +155,13 @@ impl TrailReader {
     fn open_current_segment(&mut self) -> Result<()> {
         let path = TrailWriter::segment_path(&self.trail_dir, self.cursor.segment_id);
         if path.exists() {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .open(&path)
-                .map_err(|e| {
-                    MySqlError::CommandError(format!("Failed to open segment {:?}: {}", path, e))
-                })?;
+            let mut file = OpenOptions::new().read(true).open(&path).map_err(|e| {
+                TrailError::Storage(format!("Failed to open segment {:?}: {}", path, e))
+            })?;
 
             file.seek(SeekFrom::Start(self.cursor.byte_offset))
                 .map_err(|e| {
-                    MySqlError::CommandError(format!(
+                    TrailError::Storage(format!(
                         "Failed to seek to offset {} in {:?}: {}",
                         self.cursor.byte_offset, path, e
                     ))
@@ -217,7 +214,7 @@ impl TrailReader {
             let file = self.current_file.as_mut().unwrap();
             let mut temp_chunk = [0u8; 32 * 1024];
             let bytes_read = file.read(&mut temp_chunk).map_err(|e| {
-                MySqlError::CommandError(format!("Failed to read from trail segment: {}", e))
+                TrailError::Storage(format!("Failed to read from trail segment: {}", e))
             })?;
 
             if bytes_read > 0 {
@@ -263,8 +260,8 @@ impl TrailReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trail::record::{Operation, RecordPayload, SourceCoordinates};
-    use crate::trail::writer::SyncPolicy;
+    use crate::record::{Operation, SourceCoordinates};
+    use crate::writer::SyncPolicy;
     use std::collections::HashMap;
 
     fn test_dir(name: &str) -> PathBuf {
@@ -289,7 +286,9 @@ mod tests {
 
         cursor.save(&dir).unwrap();
 
-        let loaded = ConsumerCursor::load(&dir, "test_consumer").unwrap().expect("Cursor must exist");
+        let loaded = ConsumerCursor::load(&dir, "test_consumer")
+            .unwrap()
+            .expect("Cursor must exist");
         assert_eq!(loaded.consumer_id, "test_consumer");
         assert_eq!(loaded.segment_id, 2);
         assert_eq!(loaded.byte_offset, 4096);
@@ -363,7 +362,8 @@ mod tests {
         {
             let mut writer = TrailWriter::open_with_options(&dir, 250, SyncPolicy::None).unwrap();
             for i in 1..=6 {
-                let mut rec = TrailRecord::new_commit(0, 1729000000000 + i, 100 + i, sample_source());
+                let mut rec =
+                    TrailRecord::new_commit(0, 1729000000000 + i, 100 + i, sample_source());
                 writer.append(&mut rec).unwrap();
             }
             assert!(writer.current_segment_id() > 1);
@@ -393,7 +393,8 @@ mod tests {
         {
             let mut writer = TrailWriter::open(&dir).unwrap();
             for i in 1..=4 {
-                let mut rec = TrailRecord::new_commit(0, 1729000000000 + i, 100 + i, sample_source());
+                let mut rec =
+                    TrailRecord::new_commit(0, 1729000000000 + i, 100 + i, sample_source());
                 writer.append(&mut rec).unwrap();
             }
         }

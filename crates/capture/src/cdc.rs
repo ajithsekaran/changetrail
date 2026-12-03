@@ -2,12 +2,14 @@
 
 use std::collections::HashMap;
 
-use crate::errors::Result;
-use crate::protocol::constants::*;
-use crate::protocol::packets::{
-    BinlogEventHeader, QueryEvent, RowValue, RowsEvent, RowsEventHeader, TableMapEvent, XidEvent,
+use cdc_core::RowValue;
+use cdc_trail::{Operation, SourceCoordinates, TrailRecord};
+use mysql_binlog::protocol::constants::*;
+use mysql_binlog::protocol::packets::{
+    BinlogEventHeader, QueryEvent, RowsEvent, RowsEventHeader, TableMapEvent, XidEvent,
 };
-use crate::trail::{Operation, SourceCoordinates, TrailRecord};
+
+use crate::error::Result;
 
 /// High-level change representation for an individual row mutation.
 #[derive(Debug, Clone)]
@@ -109,10 +111,8 @@ impl Transaction {
                         .iter()
                         .map(|(k, v)| format!("{}: {}", k, v))
                         .collect();
-                    let fmt_after: Vec<String> = after
-                        .iter()
-                        .map(|(k, v)| format!("{}: {}", k, v))
-                        .collect();
+                    let fmt_after: Vec<String> =
+                        after.iter().map(|(k, v)| format!("{}: {}", k, v)).collect();
                     println!("│      BEFORE: {{ {} }}", fmt_before.join(", "));
                     println!("│       AFTER: {{ {} }}", fmt_after.join(", "));
                 }
@@ -130,7 +130,9 @@ impl Transaction {
                 }
             }
         }
-        println!("└─────────────────────────────────────────────────────────────────────────────\n");
+        println!(
+            "└─────────────────────────────────────────────────────────────────────────────\n"
+        );
     }
 
     /// Converts this committed transaction into an ordered sequence of durable TrailRecords:
@@ -149,7 +151,12 @@ impl Transaction {
         };
 
         // 1. Begin record
-        records.push(TrailRecord::new_begin(0, ts_ms, self.xid, base_source.clone()));
+        records.push(TrailRecord::new_begin(
+            0,
+            ts_ms,
+            self.xid,
+            base_source.clone(),
+        ));
 
         // 2. Change records
         for change in &self.changes {
@@ -424,7 +431,9 @@ mod tests {
         begin_packet.extend_from_slice(&[0, 0, 0, 0]); // CRC32
 
         let begin_header = BinlogEventHeader::parse(&begin_packet).unwrap();
-        let result = accumulator.process_event(&begin_header, &begin_packet).unwrap();
+        let result = accumulator
+            .process_event(&begin_header, &begin_packet)
+            .unwrap();
         assert!(result.is_none());
         assert!(accumulator.current_tx.is_some());
 
@@ -446,7 +455,7 @@ mod tests {
 
     #[test]
     fn test_transaction_to_trail_records_roundtrip() {
-        use crate::trail::{RecordPayload, TrailReader, TrailWriter};
+        use cdc_trail::{RecordPayload, TrailReader, TrailWriter};
         use std::fs;
 
         let test_dir = std::env::temp_dir().join(format!("tx_trail_test_{}", std::process::id()));
@@ -482,9 +491,7 @@ mod tests {
                 RowChange::Delete {
                     schema: "inventory".to_string(),
                     table: "products".to_string(),
-                    columns: vec![
-                        ("id".to_string(), RowValue::Long(1)),
-                    ],
+                    columns: vec![("id".to_string(), RowValue::Long(1))],
                 },
             ],
         };
@@ -524,7 +531,10 @@ mod tests {
                 RecordPayload::Change { op, after, .. } => {
                     assert_eq!(op, Operation::Insert);
                     let after_map = after.unwrap();
-                    assert_eq!(after_map.get("name"), Some(&RowValue::String("Widget".into())));
+                    assert_eq!(
+                        after_map.get("name"),
+                        Some(&RowValue::String("Widget".into()))
+                    );
                 }
                 _ => panic!("Expected Change payload"),
             }
@@ -533,12 +543,20 @@ mod tests {
             let r3 = reader.next_record().unwrap().expect("Update record");
             assert_eq!(r3.lsn, 3);
             match r3.payload {
-                RecordPayload::Change { op, before, after, .. } => {
+                RecordPayload::Change {
+                    op, before, after, ..
+                } => {
                     assert_eq!(op, Operation::Update);
                     let before_map = before.unwrap();
                     let after_map = after.unwrap();
-                    assert_eq!(before_map.get("price"), Some(&RowValue::String("19.99".into())));
-                    assert_eq!(after_map.get("price"), Some(&RowValue::String("24.99".into())));
+                    assert_eq!(
+                        before_map.get("price"),
+                        Some(&RowValue::String("19.99".into()))
+                    );
+                    assert_eq!(
+                        after_map.get("price"),
+                        Some(&RowValue::String("24.99".into()))
+                    );
                 }
                 _ => panic!("Expected Change payload"),
             }
@@ -547,7 +565,9 @@ mod tests {
             let r4 = reader.next_record().unwrap().expect("Delete record");
             assert_eq!(r4.lsn, 4);
             match r4.payload {
-                RecordPayload::Change { op, before, after, .. } => {
+                RecordPayload::Change {
+                    op, before, after, ..
+                } => {
                     assert_eq!(op, Operation::Delete);
                     assert!(after.is_none());
                     assert!(before.is_some());
@@ -576,4 +596,3 @@ mod tests {
         let _ = fs::remove_dir_all(&test_dir);
     }
 }
-

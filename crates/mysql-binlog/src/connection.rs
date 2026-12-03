@@ -438,20 +438,19 @@ impl Connection {
 
         if res.rows.is_empty() {
             return Err(MySqlError::CommandError(
-                "Binary logging appears disabled on MySQL (SHOW MASTER STATUS returned 0 rows)".into(),
+                "Binary logging appears disabled on MySQL (SHOW MASTER STATUS returned 0 rows)"
+                    .into(),
             ));
         }
 
         let row = &res.rows[0];
-        let file = row
-            .first()
-            .and_then(|c| c.clone())
-            .ok_or_else(|| MySqlError::CommandError("Missing File column in SHOW MASTER STATUS".into()))?;
+        let file = row.first().and_then(|c| c.clone()).ok_or_else(|| {
+            MySqlError::CommandError("Missing File column in SHOW MASTER STATUS".into())
+        })?;
 
-        let pos_str = row
-            .get(1)
-            .and_then(|c| c.clone())
-            .ok_or_else(|| MySqlError::CommandError("Missing Position column in SHOW MASTER STATUS".into()))?;
+        let pos_str = row.get(1).and_then(|c| c.clone()).ok_or_else(|| {
+            MySqlError::CommandError("Missing Position column in SHOW MASTER STATUS".into())
+        })?;
 
         let pos = pos_str.parse::<u32>().map_err(|e| {
             MySqlError::CommandError(format!(
@@ -463,4 +462,3 @@ impl Connection {
         Ok((file, pos))
     }
 }
-

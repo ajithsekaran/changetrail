@@ -1,12 +1,24 @@
-[package]
-name = "mysql_engine"
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+# Metadata inherited by every member crate via `<field>.workspace = true`.
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
-[dependencies]
+# Single source of truth for dependency versions. Member crates opt in with
+# `<dep>.workspace = true`, so versions can never drift between crates.
+[workspace.dependencies]
+# Internal crates
+cdc-core = { path = "crates/core" }
+mysql-binlog = { path = "crates/mysql-binlog" }
+cdc-trail = { path = "crates/trail" }
+cdc-capture = { path = "crates/capture" }
+
+# External crates
 tokio = { version = "1", features = ["net", "io-util", "rt-multi-thread", "macros", "signal", "time"] }
-bytes = "1"
 anyhow = "1"
 thiserror = "2"
 tracing = "0.1"

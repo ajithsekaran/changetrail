@@ -1,24 +1,15 @@
-mod auth;
-mod cdc;
-mod checkpoint;
-mod connection;
-mod errors;
-mod network;
-mod protocol;
-mod trail;
-
-use cdc::TransactionAccumulator;
-use checkpoint::{Checkpoint, CheckpointManager};
-use connection::{Connection, ConnectionOptions};
-use protocol::constants::*;
-use protocol::packets::{BinlogEventHeader, RotateEvent, TableMapEvent};
+use cdc_capture::{Checkpoint, CheckpointManager, TransactionAccumulator};
+use cdc_trail::{TrailReader, TrailWriter};
+use mysql_binlog::network;
+use mysql_binlog::protocol::constants::*;
+use mysql_binlog::protocol::packets::{BinlogEventHeader, RotateEvent, TableMapEvent};
+use mysql_binlog::{Connection, ConnectionOptions};
 use tracing::info;
-use trail::{TrailReader, TrailWriter};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter("mysql_engine=debug")
+        .with_env_filter("mysql_engine=debug,mysql_binlog=debug,cdc_capture=debug,cdc_trail=debug")
         .init();
 
     let opts = ConnectionOptions {

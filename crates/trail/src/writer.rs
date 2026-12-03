@@ -2,8 +2,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::errors::{MySqlError, Result};
-use crate::trail::record::{RecordType, TrailRecord};
+use crate::error::{Result, TrailError};
+use crate::record::{RecordType, TrailRecord};
 
 /// Default maximum size for a trail segment before auto-rolling (20 MB).
 pub const DEFAULT_MAX_SEGMENT_SIZE: u64 = 20 * 1024 * 1024;
@@ -57,7 +57,7 @@ impl TrailWriter {
     ) -> Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir).map_err(|e| {
-            MySqlError::CommandError(format!("Failed to create trail directory {:?}: {}", dir, e))
+            TrailError::Storage(format!("Failed to create trail directory {:?}: {}", dir, e))
         })?;
 
         // 1. Discover existing segments in the directory
@@ -76,7 +76,7 @@ impl TrailWriter {
                     .truncate(false)
                     .open(&path)
                     .map_err(|e| {
-                        MySqlError::CommandError(format!(
+                        TrailError::Storage(format!(
                             "Failed to create initial trail segment {:?}: {}",
                             path, e
                         ))
@@ -127,7 +127,7 @@ impl TrailWriter {
 
         // Append to the active segment file
         self.current_file.write_all(&encoded).map_err(|e| {
-            MySqlError::CommandError(format!(
+            TrailError::Storage(format!(
                 "Failed to write record to trail segment {}: {}",
                 segment_id, e
             ))
@@ -164,7 +164,7 @@ impl TrailWriter {
             .truncate(false)
             .open(&next_path)
             .map_err(|e| {
-                MySqlError::CommandError(format!(
+                TrailError::Storage(format!(
                     "Failed to create new rolled trail segment {:?}: {}",
                     next_path, e
                 ))
@@ -186,11 +186,11 @@ impl TrailWriter {
 
     /// Flushes user-space buffers and syncs physical disk pages for the active segment file.
     pub fn flush_to_disk(&mut self) -> Result<()> {
-        self.current_file.flush().map_err(|e| {
-            MySqlError::CommandError(format!("Failed to flush trail buffer: {}", e))
-        })?;
+        self.current_file
+            .flush()
+            .map_err(|e| TrailError::Storage(format!("Failed to flush trail buffer: {}", e)))?;
         self.current_file.sync_data().map_err(|e| {
-            MySqlError::CommandError(format!("Failed to sync trail file to disk: {}", e))
+            TrailError::Storage(format!("Failed to sync trail file to disk: {}", e))
         })?;
         Ok(())
     }
@@ -212,7 +212,10 @@ impl TrailWriter {
 
     /// Constructs the standard path for a segment file: `data/trail/trail_000001.dat`.
     pub fn segment_path(dir: &Path, segment_id: u64) -> PathBuf {
-        dir.join(format!("{}{:06}{}", SEGMENT_PREFIX, segment_id, SEGMENT_EXT))
+        dir.join(format!(
+            "{}{:06}{}",
+            SEGMENT_PREFIX, segment_id, SEGMENT_EXT
+        ))
     }
 
     /// Scans a directory and returns all existing segment IDs.
@@ -223,7 +226,7 @@ impl TrailWriter {
         }
 
         let entries = fs::read_dir(dir).map_err(|e| {
-            MySqlError::CommandError(format!("Failed to read trail directory {:?}: {}", dir, e))
+            TrailError::Storage(format!("Failed to read trail directory {:?}: {}", dir, e))
         })?;
 
         for entry in entries.flatten() {
@@ -253,7 +256,7 @@ impl TrailWriter {
             .write(true)
             .open(path)
             .map_err(|e| {
-                MySqlError::CommandError(format!(
+                TrailError::Storage(format!(
                     "Failed to open segment {:?} for recovery: {}",
                     path, e
                 ))
@@ -262,13 +265,16 @@ impl TrailWriter {
         let file_len = file
             .metadata()
             .map_err(|e| {
-                MySqlError::CommandError(format!("Failed to get metadata for {:?}: {}", path, e))
+                TrailError::Storage(format!("Failed to get metadata for {:?}: {}", path, e))
             })?
             .len();
 
         let mut data = Vec::new();
         file.read_to_end(&mut data).map_err(|e| {
-            MySqlError::CommandError(format!("Failed to read segment {:?} for recovery: {}", path, e))
+            TrailError::Storage(format!(
+                "Failed to read segment {:?} for recovery: {}",
+                path, e
+            ))
         })?;
 
         let mut offset = 0usize;
@@ -305,13 +311,13 @@ impl TrailWriter {
         // If corrupted or partial trailing bytes were detected, truncate the file atomically
         if (last_valid_offset as u64) < file_len {
             file.set_len(last_valid_offset as u64).map_err(|e| {
-                MySqlError::CommandError(format!(
+                TrailError::Storage(format!(
                     "Failed to truncate corrupt tail of {:?}: {}",
                     path, e
                 ))
             })?;
             file.sync_all().map_err(|e| {
-                MySqlError::CommandError(format!(
+                TrailError::Storage(format!(
                     "Failed to sync truncated segment {:?}: {}",
                     path, e
                 ))
@@ -327,7 +333,7 @@ impl TrailWriter {
         // Seek file cursor to the end of valid data so future appends continue cleanly
         file.seek(SeekFrom::Start(last_valid_offset as u64))
             .map_err(|e| {
-                MySqlError::CommandError(format!(
+                TrailError::Storage(format!(
                     "Failed to seek to end of segment {:?}: {}",
                     path, e
                 ))
@@ -340,7 +346,7 @@ impl TrailWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trail::record::{Operation, SourceCoordinates};
+    use crate::record::{Operation, SourceCoordinates};
     use std::collections::HashMap;
 
     fn test_dir(name: &str) -> PathBuf {
@@ -383,7 +389,10 @@ mod tests {
         // Verify segment file exists on disk
         let segment_path = TrailWriter::segment_path(&dir, 1);
         assert!(segment_path.exists());
-        assert_eq!(fs::metadata(&segment_path).unwrap().len(), writer.current_segment_size());
+        assert_eq!(
+            fs::metadata(&segment_path).unwrap().len(),
+            writer.current_segment_size()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

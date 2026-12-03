@@ -1,9 +1,9 @@
-use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
-use crate::errors::{MySqlError, Result};
-use crate::protocol::packets::RowValue;
-use crate::trail::crc::crc32;
+use crate::crc::crc32;
+use crate::error::{Result, TrailError};
+use cdc_core::RowValue;
 
 /// Magic 4-byte marker at the start of every trail record ("CDC1" in ASCII).
 pub const TRAIL_MAGIC: [u8; 4] = [0x43, 0x44, 0x43, 0x31];
@@ -43,7 +43,7 @@ pub enum RecordType {
 }
 
 impl TryFrom<u8> for RecordType {
-    type Error = MySqlError;
+    type Error = TrailError;
 
     fn try_from(val: u8) -> std::result::Result<Self, Self::Error> {
         match val {
@@ -52,7 +52,7 @@ impl TryFrom<u8> for RecordType {
             0x03 => Ok(RecordType::Commit),
             0x04 => Ok(RecordType::Heartbeat),
             0x05 => Ok(RecordType::Schema),
-            other => Err(MySqlError::ProtocolViolation(format!(
+            other => Err(TrailError::Corrupt(format!(
                 "Invalid or unsupported Trail RecordType byte: 0x{:02X}",
                 other
             ))),
@@ -192,12 +192,12 @@ impl TrailRecord {
     /// `[Magic (4B)][Total Len (4B)][LSN (8B)][Timestamp (8B)][Type (1B)][Reserved (3B)][JSON Payload (NB)][CRC32 (4B)]`
     pub fn encode(&self) -> Result<Vec<u8>> {
         let payload_bytes = serde_json::to_vec(&self.payload).map_err(|e| {
-            MySqlError::CommandError(format!("Failed to serialize trail payload: {}", e))
+            TrailError::Storage(format!("Failed to serialize trail payload: {}", e))
         })?;
 
         let total_len = HEADER_SIZE + payload_bytes.len() + CRC_SIZE;
         if total_len > MAX_RECORD_SIZE {
-            return Err(MySqlError::CommandError(format!(
+            return Err(TrailError::Storage(format!(
                 "Trail record size {} exceeds maximum allowable limit of {} bytes",
                 total_len, MAX_RECORD_SIZE
             )));
@@ -247,7 +247,7 @@ impl TrailRecord {
 
         // 1. Verify Magic
         if buf[0..4] != TRAIL_MAGIC {
-            return Err(MySqlError::ProtocolViolation(format!(
+            return Err(TrailError::Corrupt(format!(
                 "Invalid Trail record magic bytes: [0x{:02X}, 0x{:02X}, 0x{:02X}, 0x{:02X}] (expected 'CDC1')",
                 buf[0], buf[1], buf[2], buf[3]
             )));
@@ -257,14 +257,14 @@ impl TrailRecord {
         let total_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
 
         if total_len < MIN_RECORD_SIZE {
-            return Err(MySqlError::ProtocolViolation(format!(
+            return Err(TrailError::Corrupt(format!(
                 "Corrupt Trail record length: {} bytes (minimum is {} bytes)",
                 total_len, MIN_RECORD_SIZE
             )));
         }
 
         if total_len > MAX_RECORD_SIZE {
-            return Err(MySqlError::ProtocolViolation(format!(
+            return Err(TrailError::Corrupt(format!(
                 "Trail record length {} bytes exceeds safety limit {}",
                 total_len, MAX_RECORD_SIZE
             )));
@@ -286,7 +286,7 @@ impl TrailRecord {
 
         let actual_crc = crc32(payload_and_header);
         if actual_crc != expected_crc {
-            return Err(MySqlError::ProtocolViolation(format!(
+            return Err(TrailError::Corrupt(format!(
                 "Trail record CRC32 mismatch! Expected 0x{:08X}, computed 0x{:08X} (data corruption detected)",
                 expected_crc, actual_crc
             )));
@@ -300,7 +300,7 @@ impl TrailRecord {
         // 5. Parse Payload
         let payload_slice = &buf[HEADER_SIZE..total_len - CRC_SIZE];
         let payload: RecordPayload = serde_json::from_slice(payload_slice).map_err(|e| {
-            MySqlError::ProtocolViolation(format!("Failed to deserialize trail payload JSON: {}", e))
+            TrailError::Corrupt(format!("Failed to deserialize trail payload JSON: {}", e))
         })?;
 
         Ok(Some((
@@ -406,7 +406,10 @@ mod tests {
 
         // Pass truncated slice: should return Ok(None) without panicking or erroring
         assert_eq!(TrailRecord::decode(&encoded[..10]).unwrap(), None);
-        assert_eq!(TrailRecord::decode(&encoded[..encoded.len() - 2]).unwrap(), None);
+        assert_eq!(
+            TrailRecord::decode(&encoded[..encoded.len() - 2]).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -416,6 +419,9 @@ mod tests {
 
         let res = TrailRecord::decode(&bad_buf);
         assert!(res.is_err());
-        assert!(res.unwrap_err().to_string().contains("Invalid Trail record magic"));
+        assert!(res
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid Trail record magic"));
     }
 }

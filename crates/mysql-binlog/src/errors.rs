@@ -7,7 +7,7 @@ pub enum MySqlError {
 
     #[error("MySQL protocol violation: {0}")]
     ProtocolViolation(String),
-    
+
     #[error("MySQL authentication failed: {0}")]
     AuthFailed(String),
 

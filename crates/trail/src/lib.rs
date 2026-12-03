@@ -1,11 +1,17 @@
-#![allow(dead_code, unused_imports)]
+//! Append-only, checksummed trail storage (store-and-forward).
+//!
+//! A capture process appends [`TrailRecord`]s through a [`TrailWriter`]; any
+//! number of downstream consumers read them independently via [`TrailReader`],
+//! each persisting its own [`ConsumerCursor`].
 
 pub mod crc;
+pub mod error;
 pub mod reader;
 pub mod record;
 pub mod writer;
 
 pub use crc::crc32;
+pub use error::{Result, TrailError};
 pub use reader::{ConsumerCursor, TrailReader};
 pub use record::{
     Operation, RecordPayload, RecordType, SourceCoordinates, TrailRecord, HEADER_SIZE,

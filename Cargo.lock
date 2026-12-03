@@ -45,6 +45,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ae3f5d315924270530207e2a68396c3cc547f6dca3fbdca317cfb1a51edb593"
 
 [[package]]
+name = "cdc-capture"
+version = "0.1.0"
+dependencies = [
+ "cdc-core",
+ "cdc-trail",
+ "mysql-binlog",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "cdc-core"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+]
+
+[[package]]
+name = "cdc-trail"
+version = "0.1.0"
+dependencies = [
+ "cdc-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -194,19 +226,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "mysql_engine"
+name = "mysql-binlog"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "bytes",
- "hex",
+ "cdc-core",
  "rand",
  "rsa",
- "serde",
- "serde_json",
  "sha1",
  "sha2",
  "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "mysql-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cdc-capture",
+ "cdc-trail",
+ "mysql-binlog",
  "tokio",
  "tracing",
  "tracing-subscriber",

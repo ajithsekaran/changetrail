@@ -1,9 +1,9 @@
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
-use serde::{Deserialize, Serialize};
 
-use crate::errors::{MySqlError, Result};
+use crate::error::{CaptureError, Result};
 
 /// Represents persistent CDC progress coordinates.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -59,13 +59,13 @@ impl CheckpointManager {
             return Ok(None);
         }
         let content = fs::read_to_string(&self.path).map_err(|e| {
-            MySqlError::CommandError(format!(
+            CaptureError::Checkpoint(format!(
                 "Failed to read checkpoint file {:?}: {}",
                 self.path, e
             ))
         })?;
         let checkpoint: Checkpoint = serde_json::from_str(&content).map_err(|e| {
-            MySqlError::CommandError(format!(
+            CaptureError::Checkpoint(format!(
                 "Failed to parse checkpoint JSON from {:?}: {}",
                 self.path, e
             ))
@@ -76,14 +76,14 @@ impl CheckpointManager {
     /// Atomically persists a checkpoint to disk (write to temp file, flush, then atomic rename).
     pub fn save(&self, checkpoint: &Checkpoint) -> Result<()> {
         let json_data = serde_json::to_string_pretty(checkpoint).map_err(|e| {
-            MySqlError::CommandError(format!("Failed to serialize checkpoint: {}", e))
+            CaptureError::Checkpoint(format!("Failed to serialize checkpoint: {}", e))
         })?;
 
         // Ensure parent directory exists
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
                 fs::create_dir_all(parent).map_err(|e| {
-                    MySqlError::CommandError(format!(
+                    CaptureError::Checkpoint(format!(
                         "Failed to create checkpoint directory {:?}: {}",
                         parent, e
                     ))
@@ -95,22 +95,25 @@ impl CheckpointManager {
         let tmp_path = self.path.with_extension("tmp");
         {
             let mut file = File::create(&tmp_path).map_err(|e| {
-                MySqlError::CommandError(format!(
+                CaptureError::Checkpoint(format!(
                     "Failed to create temporary checkpoint file {:?}: {}",
                     tmp_path, e
                 ))
             })?;
             file.write_all(json_data.as_bytes()).map_err(|e| {
-                MySqlError::CommandError(format!("Failed to write checkpoint data: {}", e))
+                CaptureError::Checkpoint(format!("Failed to write checkpoint data: {}", e))
             })?;
             file.flush().map_err(|e| {
-                MySqlError::CommandError(format!("Failed to flush checkpoint data: {}", e))
+                CaptureError::Checkpoint(format!("Failed to flush checkpoint data: {}", e))
             })?;
         }
 
         // Atomically rename tmp file over target checkpoint path
         fs::rename(&tmp_path, &self.path).map_err(|e| {
-            MySqlError::CommandError(format!("Failed to atomically rename checkpoint file: {}", e))
+            CaptureError::Checkpoint(format!(
+                "Failed to atomically rename checkpoint file: {}",
+                e
+            ))
         })?;
 
         Ok(())
@@ -121,7 +124,7 @@ impl CheckpointManager {
     pub fn clear(&self) -> Result<()> {
         if self.path.exists() {
             fs::remove_file(&self.path).map_err(|e| {
-                MySqlError::CommandError(format!(
+                CaptureError::Checkpoint(format!(
                     "Failed to delete checkpoint file {:?}: {}",
                     self.path, e
                 ))
