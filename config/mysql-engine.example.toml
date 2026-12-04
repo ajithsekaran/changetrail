@@ -1,0 +1,44 @@
+# mysql-engine configuration
+#
+# Copy to `mysql-engine.toml` (git-ignored) and adjust, or point to any file
+# with `--config <path>` / MYSQL_ENGINE_CONFIG.
+#
+# Every key can be overridden by an environment variable: prefix
+# MYSQL_ENGINE_, uppercase, and `__` between section and key, e.g.
+#   MYSQL_ENGINE_SOURCE__PASSWORD=secret
+#   MYSQL_ENGINE_TRAIL__DIR=/var/lib/mysql-engine/trail
+# Prefer the environment for secrets so they never live in a file.
+#
+# Check the resolved result (secrets redacted) with:
+#   mysql-engine check-config
+
+[source]
+host = "127.0.0.1"
+port = 3306
+user = "root"
+# password = ""                 # better: MYSQL_ENGINE_SOURCE__PASSWORD
+# Replica server_id: non-zero and unique among all replicas of this server.
+server_id = 999
+
+[capture]
+checkpoint_file = "checkpoint.json"
+heartbeat_interval_secs = 5
+
+[trail]
+dir = "data/trail"
+max_segment_size_mb = 20
+# on_commit (default): fsync at every transaction commit
+# every_record:        fsync after every record (slowest, safest)
+# none:                leave flushing to the OS (fastest, may lose data on power loss)
+sync_policy = "on_commit"
+
+[log]
+# tracing filter syntax; RUST_LOG overrides this when set.
+filter = "info"
+
+# Temporary in-process consumer that logs every trail record.
+# Will be replaced by the `apply` command and real sinks.
+[demo_consumer]
+enabled = true
+consumer_id = "postgres_target"
+poll_interval_ms = 500

@@ -18,3 +18,11 @@ tokio.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+clap.workspace = true
+figment.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+# `test` enables figment::Jail, an isolated env/cwd sandbox for config tests.
+figment = { workspace = true, features = ["test"] }

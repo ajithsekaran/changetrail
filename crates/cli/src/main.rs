@@ -1,22 +1,83 @@
+mod config;
+
+use std::path::PathBuf;
+
+use anyhow::Context;
 use cdc_capture::{Checkpoint, CheckpointManager, TransactionAccumulator};
 use cdc_trail::{TrailReader, TrailWriter};
+use clap::{Parser, Subcommand};
 use mysql_binlog::network;
 use mysql_binlog::protocol::constants::*;
 use mysql_binlog::protocol::packets::{BinlogEventHeader, RotateEvent, TableMapEvent};
 use mysql_binlog::{Connection, ConnectionOptions};
 use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+use crate::config::Config;
+
+/// MySQL change-data-capture engine.
+#[derive(Debug, Parser)]
+#[command(version, about)]
+struct Cli {
+    /// Path to the TOML configuration file.
+    #[arg(
+        short,
+        long,
+        global = true,
+        env = "MYSQL_ENGINE_CONFIG",
+        default_value = "mysql-engine.toml"
+    )]
+    config: PathBuf,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Stream changes from MySQL into the local trail.
+    Capture,
+    /// Load and validate the configuration, print it (secrets redacted) and exit.
+    CheckConfig,
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter("mysql_engine=debug,mysql_binlog=debug,cdc_capture=debug,cdc_trail=debug")
-        .init();
+    let cli = Cli::parse();
+    let config = Config::load(&cli.config)?;
 
+    match cli.command {
+        Command::CheckConfig => {
+            let rendered = toml::to_string_pretty(&config).context("rendering configuration")?;
+            println!("# Resolved configuration from '{}'", cli.config.display());
+            println!("{rendered}");
+            Ok(())
+        }
+        Command::Capture => {
+            init_logging(&config.log.filter)?;
+            run_capture(config).await
+        }
+    }
+}
+
+/// `RUST_LOG`, when set, overrides the configured filter (standard Rust convention).
+fn init_logging(configured_filter: &str) -> anyhow::Result<()> {
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(env) if !env.is_empty() => EnvFilter::try_new(&env),
+        _ => EnvFilter::try_new(configured_filter),
+    }
+    .context("invalid log filter")?;
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+    Ok(())
+}
+
+async fn run_capture(config: Config) -> anyhow::Result<()> {
+    let source = &config.source;
     let opts = ConnectionOptions {
-        host: "127.0.0.1",
-        port: 3306,
-        user: "root",
-        password: "password",
+        host: &source.host,
+        port: source.port,
+        user: &source.user,
+        password: source.password.expose(),
     };
 
     // 1. Connection #1: Main Binlog Dump Connection
@@ -26,8 +87,8 @@ async fn main() -> anyhow::Result<()> {
     let mut meta_conn = Connection::connect(opts).await?;
 
     info!(
-        "Connected to MySQL as ROOT! Connection ID: {}, Server Version: {}",
-        conn.connection_id, conn.server_version
+        "Connected to MySQL as '{}'. Connection ID: {}, Server Version: {}",
+        source.user, conn.connection_id, conn.server_version
     );
 
     let res = conn.query("SHOW BINARY LOGS;").await?;
@@ -46,19 +107,25 @@ async fn main() -> anyhow::Result<()> {
     conn.query("SET @master_binlog_checksum = @@global.binlog_checksum;")
         .await?;
 
-    // Request replication heartbeats every 5 seconds (5_000_000_000 nanoseconds)
-    info!("Setting @master_heartbeat_period = 5s...");
-    conn.query("SET @master_heartbeat_period = 5000000000;")
-        .await?;
+    // Request replication heartbeats while the binlog is idle (value is in nanoseconds)
+    let heartbeat_secs = config.capture.heartbeat_interval_secs;
+    info!("Setting @master_heartbeat_period = {}s...", heartbeat_secs);
+    conn.query(&format!(
+        "SET @master_heartbeat_period = {};",
+        heartbeat_secs * 1_000_000_000
+    ))
+    .await?;
 
     // Send COM_REGISTER_SLAVE to register as a replication slave
-    info!("Registering as replication slave with server_id=999...");
-    conn.register_slave(999).await?;
+    info!(
+        "Registering as replication slave with server_id={}...",
+        source.server_id
+    );
+    conn.register_slave(source.server_id).await?;
     info!("Slave registration completed");
 
     // Initialize Checkpoint Manager for progress persistence
-    let checkpoint_file = "checkpoint.json";
-    let checkpoint_mgr = CheckpointManager::new(checkpoint_file);
+    let checkpoint_mgr = CheckpointManager::new(&config.capture.checkpoint_file);
 
     // Determine starting binlog coordinates:
     // 1. If checkpoint exists, resume from saved checkpoint position.
@@ -83,62 +150,28 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // Initialize Trail Storage Engine (Store-and-Forward Trail Files)
-    let trail_dir = "data/trail";
-    let mut trail_writer = TrailWriter::open(trail_dir)?;
+    let trail_dir = &config.trail.dir;
+    let mut trail_writer = TrailWriter::open_with_options(
+        trail_dir,
+        config.trail.max_segment_size_bytes(),
+        config.trail.sync_policy.into(),
+    )?;
     info!(
         "📁 Trail Storage Engine active at '{}' (Segment #{}, Next LSN: {})",
-        trail_dir,
+        trail_dir.display(),
         trail_writer.current_segment_id(),
         trail_writer.next_lsn()
     );
 
-    // Start an asynchronous Target Consumer task (simulating an independent downstream app/target)
-    let target_consumer_dir = trail_dir.to_string();
-    tokio::spawn(async move {
-        let mut reader = match TrailReader::open(&target_consumer_dir, "postgres_target") {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("Target consumer failed to open trail reader: {}", e);
-                return;
-            }
-        };
-
-        info!(
-            "🎯 Target Consumer 'postgres_target' initialized (Resuming from LSN #{})",
-            reader.cursor().last_applied_lsn
-        );
-
-        loop {
-            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-
-            let mut batch_count = 0;
-            while let Ok(Some(record)) = reader.next_record() {
-                batch_count += 1;
-                tracing::info!(
-                    "🎯 [Target Consumer 'postgres_target'] Consumed LSN #{} | Type: {:?}",
-                    record.lsn,
-                    record.record_type
-                );
-            }
-
-            if batch_count > 0 {
-                if let Err(e) = reader.commit_cursor() {
-                    tracing::warn!("Target consumer failed to commit cursor: {}", e);
-                } else {
-                    tracing::debug!(
-                        "🎯 [Target Consumer 'postgres_target'] Cursor committed at LSN #{}",
-                        reader.cursor().last_applied_lsn
-                    );
-                }
-            }
-        }
-    });
+    if config.demo_consumer.enabled {
+        spawn_demo_consumer(trail_dir.clone(), config.demo_consumer.clone());
+    }
 
     info!(
         "Requesting binlog dump for {} at pos {}...",
         current_binlog_file, start_pos
     );
-    conn.request_binlog_dump(999, &current_binlog_file, start_pos)
+    conn.request_binlog_dump(source.server_id, &current_binlog_file, start_pos)
         .await?;
 
     info!("🚀 Streaming live binlog events from MySQL (Press Ctrl+C to stop)...");
@@ -296,4 +329,52 @@ async fn main() -> anyhow::Result<()> {
 
     info!("CDC Engine stopped successfully.");
     Ok(())
+}
+
+/// Temporary in-process consumer that tails the trail and logs each record.
+/// It stands in for the real `apply` command until sinks exist.
+fn spawn_demo_consumer(trail_dir: PathBuf, cfg: config::DemoConsumerConfig) {
+    tokio::spawn(async move {
+        let id = cfg.consumer_id;
+        let mut reader = match TrailReader::open(&trail_dir, id.as_str()) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("Target consumer failed to open trail reader: {}", e);
+                return;
+            }
+        };
+
+        info!(
+            "🎯 Target Consumer '{}' initialized (Resuming from LSN #{})",
+            id,
+            reader.cursor().last_applied_lsn
+        );
+
+        loop {
+            tokio::time::sleep(tokio::time::Duration::from_millis(cfg.poll_interval_ms)).await;
+
+            let mut batch_count = 0;
+            while let Ok(Some(record)) = reader.next_record() {
+                batch_count += 1;
+                tracing::info!(
+                    "🎯 [Target Consumer '{}'] Consumed LSN #{} | Type: {:?}",
+                    id,
+                    record.lsn,
+                    record.record_type
+                );
+            }
+
+            if batch_count > 0 {
+                if let Err(e) = reader.commit_cursor() {
+                    tracing::warn!("Target consumer failed to commit cursor: {}", e);
+                } else {
+                    tracing::debug!(
+                        "🎯 [Target Consumer '{}'] Cursor committed at LSN #{}",
+                        id,
+                        reader.cursor().last_applied_lsn
+                    );
+                }
+            }
+        }
+    });
 }
