@@ -2,6 +2,7 @@
 
 use crate::errors::{MySqlError, Result};
 use crate::protocol::capabilities::CLIENT_PLUGIN_AUTH;
+use crate::protocol::constants::EOF_PACKET;
 
 #[derive(Debug)]
 pub struct HandshakeV10 {
@@ -358,6 +359,17 @@ impl ColumnDef {
             column_type,
         })
     }
+}
+
+/// Returns true if `payload` is an `EOF_Packet` (end of column definitions or
+/// end of rows in a text result set).
+///
+/// An EOF packet starts with 0xFE **and is shorter than 9 bytes**. The length
+/// check matters: inside a result set a row can also start with 0xFE, when
+/// its first value is 16 MiB or longer (0xFE introduces an 8-byte length,
+/// so such a row is always at least 9 bytes long).
+pub fn is_eof_packet(payload: &[u8]) -> bool {
+    payload.first() == Some(&EOF_PACKET) && payload.len() < 9
 }
 
 /// Represents the complete result of a SELECT query.
@@ -727,5 +739,18 @@ mod tests {
         let rotate = RotateEvent::parse(&payload).unwrap();
         assert_eq!(rotate.next_position, 4);
         assert_eq!(rotate.filename, "binlog.000007");
+    }
+
+    #[test]
+    fn eof_packet_is_recognised_by_marker_and_length() {
+        // Real EOF: 0xFE + warnings(2) + status(2).
+        assert!(is_eof_packet(&[0xFE, 0, 0, 0x02, 0]));
+        // A row whose first cell is >= 16 MiB: 0xFE + 8-byte length + data.
+        let mut big_row = vec![0xFE];
+        big_row.extend_from_slice(&(1u64 << 24).to_le_bytes());
+        assert!(!is_eof_packet(&big_row));
+        // A row whose first cell is '' (length 0) starts like an OK packet.
+        assert!(!is_eof_packet(&[0x00, 0x01, b'1']));
+        assert!(!is_eof_packet(&[]));
     }
 }

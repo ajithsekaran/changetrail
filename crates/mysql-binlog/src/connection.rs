@@ -5,7 +5,9 @@ use crate::protocol::capabilities::DEFAULT_CAPABILITIES;
 use crate::protocol::constants::*;
 use crate::protocol::err::ErrPacket;
 use crate::protocol::packets::HandshakeV10;
-use crate::protocol::packets::{read_lenenc_int, read_lenenc_str, ColumnDef, QueryResult};
+use crate::protocol::packets::{
+    is_eof_packet, read_lenenc_int, read_lenenc_str, ColumnDef, QueryResult,
+};
 use tokio::net::TcpStream;
 use tracing::info;
 
@@ -295,20 +297,31 @@ impl Connection {
                     let col_def = ColumnDef::parse(&col_payload)?;
                     columns.push(col_def);
                 }
-                // Read EOF/OK packet ending column definitions
-                let (_seq, _eof) = network::read_packet(&mut self.stream).await?;
-                // Read Row Data packets
+                // Without CLIENT_DEPRECATE_EOF (we don't request it), the
+                // column definitions are terminated by an EOF packet.
+                let (_seq, eof) = network::read_packet(&mut self.stream).await?;
+                if ErrPacket::is_err(&eof) {
+                    return Err(ErrPacket::into_error(&eof));
+                }
+                if !is_eof_packet(&eof) {
+                    return Err(MySqlError::ProtocolViolation(format!(
+                        "expected EOF after {col_count} column definitions, got a {}-byte \
+                         packet starting with 0x{:02X}",
+                        eof.len(),
+                        eof.first().copied().unwrap_or_default()
+                    )));
+                }
+
+                // Rows until EOF or ERR. The first byte alone cannot decide:
+                // a row whose first cell is '' starts with 0x00 (length 0),
+                // and a cell of >= 16 MiB starts with 0xFE (8-byte length).
                 let mut rows = Vec::new();
                 loop {
                     let (_seq, row_payload) = network::read_packet(&mut self.stream).await?;
-                    if row_payload.is_empty()
-                        || row_payload[0] == EOF_PACKET
-                        || row_payload[0] == OK_PACKET
-                    {
-                        // EOF or OK marks the end of the row stream
-                        break; // End of rows!
+                    if is_eof_packet(&row_payload) {
+                        break;
                     }
-                    if row_payload[0] == ERR_PACKET {
+                    if ErrPacket::is_err(&row_payload) {
                         return Err(ErrPacket::into_error(&row_payload));
                     }
                     let mut row_pos = 0usize;
@@ -316,6 +329,12 @@ impl Connection {
                     for _ in 0..col_count {
                         let cell = read_lenenc_str(&row_payload, &mut row_pos)?;
                         row_cells.push(cell);
+                    }
+                    if row_pos != row_payload.len() {
+                        return Err(MySqlError::ProtocolViolation(format!(
+                            "row packet has {} trailing bytes after {col_count} columns",
+                            row_payload.len() - row_pos
+                        )));
                     }
                     rows.push(row_cells);
                 }

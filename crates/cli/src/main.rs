@@ -184,7 +184,12 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
     conn.request_binlog_dump(source.server_id, &current_binlog_file, start_pos)
         .await?;
 
-    info!("🚀 Streaming live binlog events from MySQL (Press Ctrl+C to stop)...");
+    info!("🚀 Streaming live binlog events from MySQL (Ctrl+C or SIGTERM to stop)...");
+
+    // Register signal listeners once, before the loop. A listener buffers a
+    // signal that arrives while the loop is busy (e.g. writing a large
+    // transaction to the trail); a fresh `ctrl_c()` per iteration would miss it.
+    let mut shutdown = ShutdownSignals::register().context("installing signal handlers")?;
 
     let mut accumulator = TransactionAccumulator::new();
     let mut event_count: u64 = 0;
@@ -198,9 +203,8 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
             result = wait_for_task(&mut demo_consumer) => {
                 return Err(demo_consumer_exit_error(result));
             }
-            _ = tokio::signal::ctrl_c() => {
-                println!();
-                info!("🛑 Received shutdown signal (Ctrl+C). Gracefully closing CDC engine...");
+            signal = shutdown.recv() => {
+                info!("🛑 Received {signal}. Gracefully closing CDC engine...");
                 break;
             }
         };
@@ -334,6 +338,55 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
     }
     info!("CDC Engine stopped successfully.");
     Ok(())
+}
+
+/// Shutdown requests: Ctrl+C (SIGINT) and, on Unix, SIGTERM, which is what
+/// `docker stop`, systemd and Kubernetes send before killing a process.
+///
+/// Listeners are created once and kept for the life of the loop, so signals
+/// that arrive between polls are buffered rather than lost.
+struct ShutdownSignals {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    ctrl_c: tokio::signal::windows::CtrlC,
+}
+
+impl ShutdownSignals {
+    fn register() -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            Ok(Self {
+                interrupt: signal(SignalKind::interrupt())?,
+                terminate: signal(SignalKind::terminate())?,
+            })
+        }
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                ctrl_c: tokio::signal::windows::ctrl_c()?,
+            })
+        }
+    }
+
+    /// Completes when a shutdown signal arrives; returns its name for logging.
+    async fn recv(&mut self) -> &'static str {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.interrupt.recv() => "SIGINT (Ctrl+C)",
+                _ = self.terminate.recv() => "SIGTERM",
+            }
+        }
+        #[cfg(windows)]
+        {
+            self.ctrl_c.recv().await;
+            "Ctrl+C"
+        }
+    }
 }
 
 /// Awaits a background task if there is one; otherwise never completes, so
