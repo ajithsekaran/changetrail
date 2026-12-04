@@ -3,6 +3,7 @@ use crate::errors::{MySqlError, Result};
 use crate::network;
 use crate::protocol::capabilities::DEFAULT_CAPABILITIES;
 use crate::protocol::constants::*;
+use crate::protocol::err::ErrPacket;
 use crate::protocol::packets::HandshakeV10;
 use crate::protocol::packets::{read_lenenc_int, read_lenenc_str, ColumnDef, QueryResult};
 use tokio::net::TcpStream;
@@ -140,27 +141,21 @@ impl Connection {
                 } else if final_res[0] == OK_PACKET {
                     true
                 } else if final_res[0] == ERR_PACKET {
-                    let err_msg = if final_res.len() > 9 {
-                        String::from_utf8_lossy(&final_res[9..]).to_string()
-                    } else {
-                        "Unknown authentication error".to_string()
-                    };
-                    return Err(MySqlError::AuthFailed(err_msg));
+                    return Err(ErrPacket::into_error(&final_res));
                 } else {
                     false
                 }
             }
             ERR_PACKET => {
-                let err_msg = if res_bytes.len() > 9 {
-                    String::from_utf8_lossy(&res_bytes[9..]).to_string()
-                } else {
-                    "Unknown authentication error".to_string()
-                };
-                return Err(MySqlError::AuthFailed(err_msg));
+                return Err(ErrPacket::into_error(&res_bytes));
             }
             AUTH_MORE_DATA => {
                 info!("AuthMoreData (0x01) received from server");
-                let auth_status = res_bytes[1];
+                let auth_status = *res_bytes.get(1).ok_or_else(|| {
+                    MySqlError::ProtocolViolation(
+                        "AuthMoreData packet without a status byte".into(),
+                    )
+                })?;
                 match auth_status {
                     AUTH_FAST_SUCCESS => {
                         info!("Fast auth successful");
@@ -202,12 +197,7 @@ impl Connection {
                         } else if final_res[0] == OK_PACKET {
                             true
                         } else if final_res[0] == ERR_PACKET {
-                            let err_msg = if final_res.len() > 9 {
-                                String::from_utf8_lossy(&final_res[9..]).to_string()
-                            } else {
-                                "Unknown authentication error".to_string()
-                            };
-                            return Err(MySqlError::AuthFailed(err_msg));
+                            return Err(ErrPacket::into_error(&final_res));
                         } else {
                             false
                         }
@@ -284,14 +274,7 @@ impl Connection {
             return Err(MySqlError::ProtocolViolation("Empty query response".into()));
         }
         match res_bytes[0] {
-            ERR_PACKET => {
-                let err_msg = if res_bytes.len() > 9 {
-                    String::from_utf8_lossy(&res_bytes[9..]).to_string()
-                } else {
-                    "Query execution failed".to_string()
-                };
-                Err(MySqlError::CommandError(err_msg))
-            }
+            ERR_PACKET => Err(ErrPacket::into_error(&res_bytes)),
             OK_PACKET => {
                 // OK packet (0 rows returned)
                 Ok(QueryResult {
@@ -326,12 +309,7 @@ impl Connection {
                         break; // End of rows!
                     }
                     if row_payload[0] == ERR_PACKET {
-                        let err_msg = if row_payload.len() > 9 {
-                            String::from_utf8_lossy(&row_payload[9..]).to_string()
-                        } else {
-                            "Error while streaming rows".to_string()
-                        };
-                        return Err(MySqlError::CommandError(err_msg));
+                        return Err(ErrPacket::into_error(&row_payload));
                     }
                     let mut row_pos = 0usize;
                     let mut row_cells = Vec::with_capacity(col_count);
@@ -378,12 +356,7 @@ impl Connection {
             );
             Ok(())
         } else if res_bytes[0] == ERR_PACKET {
-            let err_msg = if res_bytes.len() > 9 {
-                String::from_utf8_lossy(&res_bytes[9..]).to_string()
-            } else {
-                "Failed to register as slave".to_string()
-            };
-            Err(MySqlError::CommandError(err_msg))
+            Err(ErrPacket::into_error(&res_bytes))
         } else {
             Err(MySqlError::ProtocolViolation(
                 "Unexpected response from COM_REGISTER_SLAVE".into(),

@@ -1,6 +1,7 @@
 mod config;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Context;
 use cdc_capture::{Checkpoint, CheckpointManager, TransactionAccumulator};
@@ -8,9 +9,11 @@ use cdc_trail::{TrailReader, TrailWriter};
 use clap::{Parser, Subcommand};
 use mysql_binlog::network;
 use mysql_binlog::protocol::constants::*;
+use mysql_binlog::protocol::err::ErrPacket;
 use mysql_binlog::protocol::packets::{BinlogEventHeader, RotateEvent};
 use mysql_binlog::protocol::table_map::TableMapEvent;
 use mysql_binlog::{Connection, ConnectionOptions};
+use tokio::task::{JoinError, JoinHandle};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -166,9 +169,13 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
         trail_writer.next_lsn()
     );
 
-    if config.demo_consumer.enabled {
-        spawn_demo_consumer(trail_dir.clone(), config.demo_consumer.clone());
-    }
+    // The demo consumer runs as a separate task; its handle is watched by the
+    // main loop below so that if it fails, the whole engine stops loudly
+    // instead of capture carrying on with a dead consumer.
+    let mut demo_consumer = config
+        .demo_consumer
+        .enabled
+        .then(|| spawn_demo_consumer(trail_dir.clone(), config.demo_consumer.clone()));
 
     info!(
         "Requesting binlog dump for {} at pos {}...",
@@ -185,12 +192,11 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
     loop {
         let event_bytes: Vec<u8> = tokio::select! {
             res = network::read_packet(&mut conn.stream) => {
-                let (_seq, bytes): (u8, Vec<u8>) = res?;
-                if bytes.is_empty() {
-                    info!("Binlog stream EOF reached from server. Closing connection.");
-                    break;
-                }
+                let (_seq, bytes) = res.context("reading from the binlog stream")?;
                 bytes
+            }
+            result = wait_for_task(&mut demo_consumer) => {
+                return Err(demo_consumer_exit_error(result));
             }
             _ = tokio::signal::ctrl_c() => {
                 println!();
@@ -199,14 +205,21 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
             }
         };
 
-        if event_bytes[0] == ERR_PACKET {
-            let err_msg = if event_bytes.len() > 9 {
-                String::from_utf8_lossy(&event_bytes[9..]).to_string()
-            } else {
-                "Unknown binlog dump error".to_string()
-            };
-            eprintln!("\n❌ MySQL Binlog Stream Error: {}\n", err_msg);
-            break;
+        // A blocking COM_BINLOG_DUMP stream never ends on its own: an ERR or
+        // EOF packet here means the server stopped serving us. Exit with an
+        // error so a supervisor (systemd, Docker, Kubernetes) restarts or alerts.
+        match event_bytes.first() {
+            Some(&OK_PACKET) => {}
+            Some(&ERR_PACKET) => {
+                return Err(anyhow::Error::new(ErrPacket::into_error(&event_bytes))
+                    .context("MySQL ended the binlog stream with an error"));
+            }
+            Some(&EOF_PACKET) => anyhow::bail!("MySQL ended the binlog stream (EOF packet)"),
+            Some(other) => anyhow::bail!(
+                "unexpected binlog stream packet: first byte 0x{other:02X}, {} bytes",
+                event_bytes.len()
+            ),
+            None => anyhow::bail!("empty packet on the binlog stream"),
         }
 
         let header = BinlogEventHeader::parse(&event_bytes)?;
@@ -316,8 +329,32 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
         }
     }
 
+    if let Some(handle) = demo_consumer.take() {
+        handle.abort();
+    }
     info!("CDC Engine stopped successfully.");
     Ok(())
+}
+
+/// Awaits a background task if there is one; otherwise never completes, so
+/// it can sit in a `select!` without ever winning.
+async fn wait_for_task<T>(task: &mut Option<JoinHandle<T>>) -> Result<T, JoinError> {
+    match task {
+        Some(handle) => handle.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The demo consumer loops forever, so any exit at all is an error.
+fn demo_consumer_exit_error(result: Result<anyhow::Result<()>, JoinError>) -> anyhow::Error {
+    match result {
+        Ok(Err(e)) => e.context("demo consumer failed"),
+        Ok(Ok(())) => anyhow::anyhow!("demo consumer exited unexpectedly"),
+        Err(join_err) if join_err.is_panic() => {
+            anyhow::anyhow!("demo consumer panicked: {join_err}")
+        }
+        Err(join_err) => anyhow::anyhow!("demo consumer task was cancelled: {join_err}"),
+    }
 }
 
 /// Refuses to start against a source whose settings would make the captured
@@ -384,16 +421,16 @@ async fn validate_source_settings(conn: &mut Connection) -> anyhow::Result<()> {
 
 /// Temporary in-process consumer that tails the trail and logs each record.
 /// It stands in for the real `apply` command until sinks exist.
-fn spawn_demo_consumer(trail_dir: PathBuf, cfg: config::DemoConsumerConfig) {
+///
+/// Returns only on failure; the caller treats that as fatal.
+fn spawn_demo_consumer(
+    trail_dir: PathBuf,
+    cfg: config::DemoConsumerConfig,
+) -> JoinHandle<anyhow::Result<()>> {
     tokio::spawn(async move {
         let id = cfg.consumer_id;
-        let mut reader = match TrailReader::open(&trail_dir, id.as_str()) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("Target consumer failed to open trail reader: {}", e);
-                return;
-            }
-        };
+        let mut reader = TrailReader::open(&trail_dir, id.as_str())
+            .with_context(|| format!("opening trail reader '{id}' in '{}'", trail_dir.display()))?;
 
         info!(
             "🎯 Target Consumer '{}' initialized (Resuming from LSN #{})",
@@ -401,11 +438,28 @@ fn spawn_demo_consumer(trail_dir: PathBuf, cfg: config::DemoConsumerConfig) {
             reader.cursor().last_applied_lsn
         );
 
+        let poll_interval = Duration::from_millis(cfg.poll_interval_ms);
         loop {
-            tokio::time::sleep(tokio::time::Duration::from_millis(cfg.poll_interval_ms)).await;
+            tokio::time::sleep(poll_interval).await;
 
-            let mut batch_count = 0;
-            while let Ok(Some(record)) = reader.next_record() {
+            // Drain everything available. The three outcomes are distinct:
+            //   Ok(Some) -> a record to process
+            //   Ok(None) -> caught up with the writer; poll again later
+            //   Err      -> corrupt/incompatible trail or I/O failure: stop
+            let mut batch_count = 0u64;
+            loop {
+                let record = match reader.next_record() {
+                    Ok(Some(record)) => record,
+                    Ok(None) => break,
+                    Err(e) => {
+                        let c = reader.cursor();
+                        return Err(anyhow::Error::new(e).context(format!(
+                            "consumer '{id}' cannot read the trail at segment {} offset {} \
+                             (last applied LSN {})",
+                            c.segment_id, c.byte_offset, c.last_applied_lsn
+                        )));
+                    }
+                };
                 batch_count += 1;
                 tracing::info!(
                     "🎯 [Target Consumer '{}'] Consumed LSN #{} | Type: {:?}",
@@ -416,16 +470,15 @@ fn spawn_demo_consumer(trail_dir: PathBuf, cfg: config::DemoConsumerConfig) {
             }
 
             if batch_count > 0 {
-                if let Err(e) = reader.commit_cursor() {
-                    tracing::warn!("Target consumer failed to commit cursor: {}", e);
-                } else {
-                    tracing::debug!(
-                        "🎯 [Target Consumer '{}'] Cursor committed at LSN #{}",
-                        id,
-                        reader.cursor().last_applied_lsn
-                    );
-                }
+                reader
+                    .commit_cursor()
+                    .with_context(|| format!("consumer '{id}' failed to persist its cursor"))?;
+                tracing::debug!(
+                    "🎯 [Target Consumer '{}'] Cursor committed at LSN #{}",
+                    id,
+                    reader.cursor().last_applied_lsn
+                );
             }
         }
-    });
+    })
 }

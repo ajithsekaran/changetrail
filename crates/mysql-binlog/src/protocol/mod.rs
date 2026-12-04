@@ -1,6 +1,7 @@
 pub mod capabilities;
 pub mod charset;
 pub mod constants;
+pub mod err;
 pub mod json;
 pub mod packets;
 pub mod reader;
