@@ -413,21 +413,6 @@ impl Connection {
         Ok(())
     }
 
-    pub async fn fetch_column_names(&mut self, schema: &str, table: &str) -> Result<Vec<String>> {
-        let query = format!(
-            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}' ORDER BY ORDINAL_POSITION;",
-            schema, table
-        );
-        let res = self.query(&query).await?;
-        let mut names = Vec::new();
-        for row in res.rows {
-            if let Some(Some(col_name)) = row.first() {
-                names.push(col_name.clone());
-            }
-        }
-        Ok(names)
-    }
-
     /// Queries the MySQL server for current binary log coordinates (SHOW MASTER STATUS / SHOW BINARY LOG STATUS).
     pub async fn get_master_status(&mut self) -> Result<(String, u32)> {
         // MySQL 8.0 uses SHOW MASTER STATUS; MySQL 8.4+ aliases it to SHOW BINARY LOG STATUS

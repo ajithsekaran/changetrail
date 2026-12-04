@@ -13,6 +13,11 @@ pub enum CaptureError {
     #[error(transparent)]
     Trail(#[from] TrailError),
 
+    /// The event stream is not consistent with itself (e.g. a ROWS event
+    /// whose TABLE_MAP was never seen). Continuing would lose changes.
+    #[error("inconsistent binlog stream: {0}")]
+    Inconsistent(String),
+
     /// Failure loading or persisting the capture checkpoint.
     #[error("checkpoint error: {0}")]
     Checkpoint(String),

@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use cdc_core::RowValue;
 use cdc_trail::{Operation, SourceCoordinates, TrailRecord};
 use mysql_binlog::protocol::constants::*;
-use mysql_binlog::protocol::packets::{
-    BinlogEventHeader, QueryEvent, RowsEvent, RowsEventHeader, TableMapEvent, XidEvent,
-};
+use mysql_binlog::protocol::packets::{BinlogEventHeader, QueryEvent, XidEvent};
+use mysql_binlog::protocol::rows::{RowImage, RowsEvent, RowsEventHeader};
+use mysql_binlog::protocol::table_map::TableMapEvent;
 
-use crate::error::Result;
+use crate::error::{CaptureError, Result};
 
 /// High-level change representation for an individual row mutation.
 #[derive(Debug, Clone)]
@@ -300,32 +300,29 @@ impl TransactionAccumulator {
 
             WRITE_ROWS_EVENT_V2 | UPDATE_ROWS_EVENT_V2 | DELETE_ROWS_EVENT_V2 => {
                 let (rows_header, pos) = RowsEventHeader::parse(payload)?;
-                let table_map = match self.table_maps.get(&rows_header.table_id) {
-                    Some(map) => map,
-                    None => {
-                        tracing::warn!(
-                            "Received rows event for unknown table_id={}",
-                            rows_header.table_id
-                        );
-                        return Ok(None);
-                    }
-                };
+                // Every ROWS event is preceded by its TABLE_MAP in the same
+                // transaction. If it is missing, dropping the rows would
+                // silently lose changes, so stop instead.
+                let table_map = self.table_maps.get(&rows_header.table_id).ok_or_else(|| {
+                    CaptureError::Inconsistent(format!(
+                        "ROWS event for table_id={} without a preceding TABLE_MAP",
+                        rows_header.table_id
+                    ))
+                })?;
+
+                // Names, signedness and charsets come from the TABLE_MAP's
+                // optional metadata; without it the values would be wrong.
+                table_map.require_full_metadata()?;
 
                 let rows_event =
                     RowsEvent::parse(payload, header.event_type, rows_header, pos, table_map)?;
 
-                let map_row = |values: Vec<RowValue>| -> Vec<(String, RowValue)> {
-                    values
+                // Values carry their column index, so partial row images
+                // (binlog_row_image=MINIMAL/NOBLOB) still get the right names.
+                let map_row = |image: RowImage| -> Vec<(String, RowValue)> {
+                    image
                         .into_iter()
-                        .enumerate()
-                        .map(|(idx, val)| {
-                            let name = table_map
-                                .column_names
-                                .get(idx)
-                                .cloned()
-                                .unwrap_or_else(|| format!("col_{}", idx));
-                            (name, val)
-                        })
+                        .map(|(idx, val)| (table_map.columns[idx].name.clone(), val))
                         .collect()
                 };
 
@@ -471,8 +468,8 @@ mod tests {
                     schema: "inventory".to_string(),
                     table: "products".to_string(),
                     columns: vec![
-                        ("id".to_string(), RowValue::Long(1)),
-                        ("name".to_string(), RowValue::String("Widget".to_string())),
+                        ("id".to_string(), RowValue::Int(1)),
+                        ("name".to_string(), RowValue::Text("Widget".to_string())),
                         ("price".to_string(), RowValue::Decimal("19.99".to_string())),
                     ],
                 },
@@ -480,18 +477,18 @@ mod tests {
                     schema: "inventory".to_string(),
                     table: "products".to_string(),
                     before: vec![
-                        ("id".to_string(), RowValue::Long(1)),
+                        ("id".to_string(), RowValue::Int(1)),
                         ("price".to_string(), RowValue::Decimal("19.99".to_string())),
                     ],
                     after: vec![
-                        ("id".to_string(), RowValue::Long(1)),
+                        ("id".to_string(), RowValue::Int(1)),
                         ("price".to_string(), RowValue::Decimal("24.99".to_string())),
                     ],
                 },
                 RowChange::Delete {
                     schema: "inventory".to_string(),
                     table: "products".to_string(),
-                    columns: vec![("id".to_string(), RowValue::Long(1))],
+                    columns: vec![("id".to_string(), RowValue::Int(1))],
                 },
             ],
         };
@@ -533,8 +530,9 @@ mod tests {
                     let after_map = after.unwrap();
                     assert_eq!(
                         after_map.get("name"),
-                        Some(&RowValue::String("Widget".into()))
+                        Some(&RowValue::Text("Widget".into()))
                     );
+                    assert_eq!(after_map.get("id"), Some(&RowValue::Int(1)));
                 }
                 _ => panic!("Expected Change payload"),
             }
@@ -549,13 +547,14 @@ mod tests {
                     assert_eq!(op, Operation::Update);
                     let before_map = before.unwrap();
                     let after_map = after.unwrap();
+                    // Decimals stay decimals through the trail (v1 turned them into strings).
                     assert_eq!(
                         before_map.get("price"),
-                        Some(&RowValue::String("19.99".into()))
+                        Some(&RowValue::Decimal("19.99".into()))
                     );
                     assert_eq!(
                         after_map.get("price"),
-                        Some(&RowValue::String("24.99".into()))
+                        Some(&RowValue::Decimal("24.99".into()))
                     );
                 }
                 _ => panic!("Expected Change payload"),

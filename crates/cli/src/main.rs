@@ -8,7 +8,8 @@ use cdc_trail::{TrailReader, TrailWriter};
 use clap::{Parser, Subcommand};
 use mysql_binlog::network;
 use mysql_binlog::protocol::constants::*;
-use mysql_binlog::protocol::packets::{BinlogEventHeader, RotateEvent, TableMapEvent};
+use mysql_binlog::protocol::packets::{BinlogEventHeader, RotateEvent};
+use mysql_binlog::protocol::table_map::TableMapEvent;
 use mysql_binlog::{Connection, ConnectionOptions};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -83,13 +84,15 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
     // 1. Connection #1: Main Binlog Dump Connection
     let mut conn = Connection::connect(opts).await?;
 
-    // 2. Connection #2: Dedicated Metadata Connection for INFORMATION_SCHEMA queries
+    // 2. Connection #2: metadata queries (the dump connection is busy streaming)
     let mut meta_conn = Connection::connect(opts).await?;
 
     info!(
         "Connected to MySQL as '{}'. Connection ID: {}, Server Version: {}",
         source.user, conn.connection_id, conn.server_version
     );
+
+    validate_source_settings(&mut meta_conn).await?;
 
     let res = conn.query("SHOW BINARY LOGS;").await?;
     println!("\n=== MySQL Binary Logs ===");
@@ -243,33 +246,19 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
                 );
             }
             TABLE_MAP_EVENT => {
-                let mut table_map = TableMapEvent::parse(&event_bytes)?;
-
-                // Fetch column string names from INFORMATION_SCHEMA if not already cached
-                if accumulator
-                    .get_table(table_map.table_id)
-                    .is_none_or(|t| t.column_names.is_empty())
-                {
-                    match meta_conn
-                        .fetch_column_names(&table_map.schema, &table_map.table)
-                        .await
-                    {
-                        Ok(names) => {
-                            table_map.column_names = names;
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to fetch column names for {}.{}: {}",
-                                table_map.schema,
-                                table_map.table,
-                                e
-                            );
-                        }
-                    }
-                }
-                info!(
-                    "📍 TABLE_MAP: table_id={}, table={}.{}, cols={:?}",
-                    table_map.table_id, table_map.schema, table_map.table, table_map.column_names
+                // Column names, signedness and charsets travel inside the event
+                // (binlog_row_metadata=FULL), so no INFORMATION_SCHEMA lookup.
+                let table_map = TableMapEvent::parse(&event_bytes)?;
+                tracing::debug!(
+                    "TABLE_MAP: table_id={}, table={}.{}, cols={:?}",
+                    table_map.table_id,
+                    table_map.schema,
+                    table_map.table,
+                    table_map
+                        .columns
+                        .iter()
+                        .map(|c| &c.name)
+                        .collect::<Vec<_>>()
                 );
                 accumulator.register_table(table_map);
             }
@@ -328,6 +317,68 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
     }
 
     info!("CDC Engine stopped successfully.");
+    Ok(())
+}
+
+/// Refuses to start against a source whose settings would make the captured
+/// data wrong or incomplete, with a message that says how to fix it.
+async fn validate_source_settings(conn: &mut Connection) -> anyhow::Result<()> {
+    let res = conn
+        .query(
+            "SELECT @@global.log_bin, @@global.binlog_format, @@global.binlog_row_metadata, \
+             @@global.binlog_row_image, @@global.binlog_row_value_options, \
+             @@global.binlog_checksum",
+        )
+        .await
+        .context("reading binlog settings from the source")?;
+    let row = res.rows.first().context("no row reading binlog settings")?;
+    let get = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
+    let (log_bin, format, metadata, image, value_options, checksum) =
+        (get(0), get(1), get(2), get(3), get(4), get(5));
+
+    let mut problems = Vec::new();
+    if log_bin != "1" {
+        problems.push("binary logging is disabled (log_bin=OFF)".to_string());
+    }
+    if !format.eq_ignore_ascii_case("ROW") {
+        problems.push(format!(
+            "binlog_format={format}: only ROW carries the changed row values"
+        ));
+    }
+    if !metadata.eq_ignore_ascii_case("FULL") {
+        problems.push(format!(
+            "binlog_row_metadata={metadata}: FULL is required to decode UNSIGNED integers, \
+             character sets, ENUM/SET values and column names \
+             (SET PERSIST binlog_row_metadata=FULL)"
+        ));
+    }
+    if value_options.to_ascii_uppercase().contains("PARTIAL_JSON") {
+        problems.push(
+            "binlog_row_value_options=PARTIAL_JSON: partial JSON updates are not supported yet"
+                .to_string(),
+        );
+    }
+    // The event decoders strip a 4-byte CRC32 tail from every event.
+    if !checksum.eq_ignore_ascii_case("CRC32") {
+        problems.push(format!(
+            "binlog_checksum={checksum}: only CRC32 is supported yet"
+        ));
+    }
+    if !problems.is_empty() {
+        anyhow::bail!(
+            "the source MySQL server is not configured for change capture:\n  - {}",
+            problems.join("\n  - ")
+        );
+    }
+    if !image.eq_ignore_ascii_case("FULL") {
+        tracing::warn!(
+            "binlog_row_image={image}: row images will contain only some columns; \
+             updates and deletes will not carry the full before-image"
+        );
+    }
+    info!(
+        "Source binlog settings OK (format=ROW, row_metadata=FULL, row_image={image}, checksum=CRC32)"
+    );
     Ok(())
 }
 

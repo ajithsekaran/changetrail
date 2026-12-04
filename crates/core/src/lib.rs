@@ -5,4 +5,4 @@
 
 mod value;
 
-pub use value::RowValue;
+pub use value::{Date, DateTime, RowValue, Time, Timestamp};

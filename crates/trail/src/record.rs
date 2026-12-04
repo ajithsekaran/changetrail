@@ -5,8 +5,15 @@ use crate::crc::crc32;
 use crate::error::{Result, TrailError};
 use cdc_core::RowValue;
 
-/// Magic 4-byte marker at the start of every trail record ("CDC1" in ASCII).
-pub const TRAIL_MAGIC: [u8; 4] = [0x43, 0x44, 0x43, 0x31];
+/// Magic 4-byte marker at the start of every trail record: "CDC" + format version.
+///
+/// Version history:
+/// - `CDC1`: column values as untagged JSON (lost their type on reload).
+/// - `CDC2`: column values as tagged JSON (`{"t":"uint","v":200}`), lossless.
+pub const TRAIL_MAGIC: [u8; 4] = *b"CDC2";
+
+/// Magic of the previous, no longer readable format version.
+pub const TRAIL_MAGIC_V1: [u8; 4] = *b"CDC1";
 
 /// Fixed header size in bytes:
 /// - 4 bytes Magic
@@ -246,9 +253,17 @@ impl TrailRecord {
         }
 
         // 1. Verify Magic
+        if buf[0..4] == TRAIL_MAGIC_V1 {
+            return Err(TrailError::Incompatible(
+                "record is in trail format v1 (CDC1), written by an older build. \
+                 v1 stored column values without their types and cannot be read \
+                 losslessly; move the old trail directory aside and re-capture."
+                    .into(),
+            ));
+        }
         if buf[0..4] != TRAIL_MAGIC {
             return Err(TrailError::Corrupt(format!(
-                "Invalid Trail record magic bytes: [0x{:02X}, 0x{:02X}, 0x{:02X}, 0x{:02X}] (expected 'CDC1')",
+                "Invalid Trail record magic bytes: [0x{:02X}, 0x{:02X}, 0x{:02X}, 0x{:02X}] (expected 'CDC2')",
                 buf[0], buf[1], buf[2], buf[3]
             )));
         }
@@ -297,10 +312,14 @@ impl TrailRecord {
         let timestamp_ms = u64::from_le_bytes(buf[16..24].try_into().unwrap());
         let record_type = RecordType::try_from(buf[24])?;
 
-        // 5. Parse Payload
+        // 5. Parse Payload. The CRC32 matched, so these are exactly the bytes
+        // that were written: a failure here means "written by a build with a
+        // different payload schema", not corruption.
         let payload_slice = &buf[HEADER_SIZE..total_len - CRC_SIZE];
         let payload: RecordPayload = serde_json::from_slice(payload_slice).map_err(|e| {
-            TrailError::Corrupt(format!("Failed to deserialize trail payload JSON: {}", e))
+            TrailError::Incompatible(format!(
+                "LSN {lsn}: payload passed its CRC32 check but cannot be decoded: {e}"
+            ))
         })?;
 
         Ok(Some((
@@ -331,9 +350,11 @@ mod tests {
     #[test]
     fn test_trail_record_encode_decode_roundtrip() {
         let mut row_after = HashMap::new();
-        row_after.insert("id".to_string(), RowValue::Long(101));
-        row_after.insert("name".to_string(), RowValue::String("Keyboard".to_string()));
+        row_after.insert("id".to_string(), RowValue::UInt(101));
+        row_after.insert("name".to_string(), RowValue::Text("Keyboard".to_string()));
         row_after.insert("price".to_string(), RowValue::Decimal("89.99".to_string()));
+        row_after.insert("raw".to_string(), RowValue::Bytes(vec![0xDE, 0xAD]));
+        let expected_after = row_after.clone();
 
         let record = TrailRecord::new_change(
             1,
@@ -368,16 +389,9 @@ mod tests {
                 assert_eq!(op, Operation::Insert);
                 assert_eq!(schema, "inventory");
                 assert_eq!(table, "products");
-                let after_map = after.unwrap();
-                assert_eq!(after_map.get("id"), Some(&RowValue::LongLong(101)));
-                assert_eq!(
-                    after_map.get("name"),
-                    Some(&RowValue::String("Keyboard".to_string()))
-                );
-                assert_eq!(
-                    after_map.get("price"),
-                    Some(&RowValue::String("89.99".to_string()))
-                );
+                // Every value comes back as exactly the variant that was written
+                // (format v1 turned UInt → LongLong, Decimal/Bytes → String).
+                assert_eq!(after.unwrap(), expected_after);
             }
             _ => panic!("Expected Change payload"),
         }
@@ -410,6 +424,16 @@ mod tests {
             TrailRecord::decode(&encoded[..encoded.len() - 2]).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn test_trail_record_v1_is_incompatible_not_corrupt() {
+        let mut encoded = TrailRecord::new_begin(1, 0, 1, sample_source())
+            .encode()
+            .unwrap();
+        encoded[0..4].copy_from_slice(&TRAIL_MAGIC_V1);
+        let err = TrailRecord::decode(&encoded).unwrap_err();
+        assert!(matches!(err, TrailError::Incompatible(_)), "{err}");
     }
 
     #[test]

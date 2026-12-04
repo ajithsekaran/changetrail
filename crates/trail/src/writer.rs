@@ -297,6 +297,13 @@ impl TrailWriter {
                     );
                     break;
                 }
+                Err(TrailError::Incompatible(msg)) => {
+                    // Intact data in a format this build cannot read. Truncating
+                    // it would delete committed changes, so refuse to start.
+                    return Err(TrailError::Incompatible(format!(
+                        "segment {path:?} at offset {offset}: {msg}"
+                    )));
+                }
                 Err(e) => {
                     // Corrupted record / CRC mismatch
                     tracing::warn!(
@@ -477,6 +484,32 @@ mod tests {
             assert_eq!(offset, valid_len);
             assert_eq!(rec3.lsn, 3);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A segment from an older format version is intact data, not a torn
+    /// write. Opening must fail and leave every byte in place; the old
+    /// recovery logic would have "self-healed" it by truncating to zero.
+    #[test]
+    fn test_trail_writer_refuses_to_truncate_old_format() {
+        let dir = test_dir("old_format");
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut v1 = TrailRecord::new_begin(1, 0, 42, sample_source())
+            .encode()
+            .unwrap();
+        v1[0..4].copy_from_slice(&crate::record::TRAIL_MAGIC_V1);
+        let body_len = v1.len() - 4;
+        let crc = crate::crc::crc32(&v1[..body_len]);
+        v1[body_len..].copy_from_slice(&crc.to_le_bytes());
+
+        let segment_path = TrailWriter::segment_path(&dir, 1);
+        fs::write(&segment_path, &v1).unwrap();
+
+        let err = TrailWriter::open(&dir).err().expect("open must fail");
+        assert!(matches!(err, TrailError::Incompatible(_)), "{err}");
+        assert_eq!(fs::read(&segment_path).unwrap(), v1, "segment was modified");
 
         let _ = fs::remove_dir_all(&dir);
     }

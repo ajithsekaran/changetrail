@@ -15,6 +15,6 @@ pub use error::{Result, TrailError};
 pub use reader::{ConsumerCursor, TrailReader};
 pub use record::{
     Operation, RecordPayload, RecordType, SourceCoordinates, TrailRecord, HEADER_SIZE,
-    MAX_RECORD_SIZE, MIN_RECORD_SIZE, TRAIL_MAGIC,
+    MAX_RECORD_SIZE, MIN_RECORD_SIZE, TRAIL_MAGIC, TRAIL_MAGIC_V1,
 };
 pub use writer::{SyncPolicy, TrailWriter, DEFAULT_MAX_SEGMENT_SIZE};
