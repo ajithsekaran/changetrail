@@ -5,7 +5,7 @@
 - **Files examined:** `crates/mysql-binlog/src/network.rs`, `crates/mysql-binlog/src/connection.rs`, `crates/cli/src/main.rs`
 - **Verified against:** MySQL 8.0.46 (Docker `mysql-test`, `max_allowed_packet` = 64 MiB)
 
-Phase 0 step 6 was planned as two small fixes. Testing each fix against the real server turned up five more bugs in the same area: what the engine does when bytes are bigger, stranger or later than expected. This note records all of them.
+Phase 0 step 6 was planned as two small fixes. Testing each fix against the real server turned up five more bugs (and a later question turned up a sixth) in the same area: what the engine does when bytes are bigger, stranger or later than expected. This note records all of them.
 
 ---
 
@@ -40,6 +40,7 @@ The rule: **a frame of exactly `0xFFFFFF` bytes always means "more follows"**. S
 | 5 | Capture loop | ERR packet on the binlog stream: print, `break`, return `Ok(())` | Process exited with **status 0** after MySQL refused it, so a supervisor sees a clean stop and does not restart or alert | Code review in 6a |
 | 6 | 6 hand-written ERR parsers | Kept bytes `[9..]` only | The numeric error code (e.g. 1236 "binlog purged") was thrown away | Code review in 6a |
 | 7 | Capture loop | `tokio::signal::ctrl_c()` created on every loop iteration | A Ctrl+C that arrives while the loop is busy (e.g. writing a large transaction) is **lost**. SIGTERM was not handled at all, so `docker stop` / Kubernetes always ended in a hard kill | Noticed when a live test hung; confirmed with a standalone experiment |
+| 8 | `Connection::connect` | Assumed the server's first packet is always the greeting | When MySQL refuses a connection from the TCP connection alone (1040 Too many connections, 1129 Host blocked, 1130 Host not allowed), it sends an ERR packet **instead of** the greeting. Its `0xFF` byte was misread as the protocol version. Live: `Unsupported protocol version 255` instead of `ERROR 1040: Too many connections` | A question about ERR packets without a message (2026-12-10) |
 
 ## 3. How each was fixed
 
@@ -53,12 +54,15 @@ The rule: **a frame of exactly `0xFFFFFF` bytes always means "more follows"**. S
 
 **7: signals.** `ShutdownSignals` registers SIGINT and SIGTERM listeners once, before the loop. A registered listener buffers a signal until it is polled; a fresh `ctrl_c()` future only sees signals sent after it is created.
 
+**8: refused before the greeting.** `connect` checks the first packet with `ErrPacket::is_err` before parsing it as a greeting. Captured on the wire (MySQL 8.0.46, `max_connections` exceeded): `ff 10 04 54 6f 6f 20 6d 61 6e 79 …`, which is code 1040 followed directly by the message, with **no `#` and no SQLSTATE**, because no capabilities have been agreed at that point. `Display` now leaves out the SQLSTATE and message when they are empty, instead of printing a dangling `: `.
+
 ## 4. Lessons
 
 - **`while let` hides variants.** It stops on anything that does not match, so an error looks the same as "no data". Use `match` whenever the non-matching cases mean different things.
 - **A spawned task's failure is invisible unless someone awaits its `JoinHandle`.** Its result has two layers: the outer `Result` reports a panic or cancellation (`JoinError`), and the inner one is the task's own result.
 - **Exit codes are an interface.** systemd, Docker and Kubernetes decide whether to restart or alert based on them.
 - **Branch on error codes, not message text.**
+- **Any server packet can be an ERR packet**, including the very first one. Check for `0xFF` before parsing a packet as the type you expect.
 - **Never classify packets by first byte alone** when payload data can begin with the same byte.
 - **Signals and `select!`:** create long-lived listeners outside the loop. Futures created inside a loop are new each iteration and may miss events that happened in between.
 - **Test against the real server, and test the old build too.** Bugs 1 and 3 were reproduced failing before the fix and passing after it (`crates/mysql-binlog/tests/live_mysql.rs`). Bug 7 only showed up because a live test hung.

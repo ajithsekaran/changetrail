@@ -33,8 +33,17 @@ impl Connection {
         let mut stream = TcpStream::connect(&addr).await?;
         info!("TCP connection established");
 
-        // Step 1: Read Initial Handshake packet
+        // Step 1: Read Initial Handshake packet.
+        //
+        // The server may refuse us before any MySQL exchange, sending an
+        // ERR_Packet *instead of* the greeting when it can decide from the
+        // TCP connection alone: 1040 Too many connections, 1129 Host is
+        // blocked, 1130 Host is not allowed to connect. Check for that first,
+        // or the 0xFF byte is misread as "protocol version 255".
         let (_seq, payload) = network::read_packet(&mut stream).await?;
+        if ErrPacket::is_err(&payload) {
+            return Err(ErrPacket::into_error(&payload));
+        }
         let handshake = HandshakeV10::parse(&payload)?;
         info!(
             "Handshake received: server_version={}, connection_id={}",
@@ -437,5 +446,63 @@ impl Connection {
         })?;
 
         Ok((file, pos))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    /// A fake server that accepts one connection and answers with `first_packet`
+    /// (framed as sequence 0) instead of a greeting.
+    async fn fake_server(first_packet: Vec<u8>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            network::write_packet(&mut socket, 0, &first_packet)
+                .await
+                .unwrap();
+            socket.shutdown().await.ok();
+        });
+        port
+    }
+
+    async fn connect_to(port: u16) -> Result<Connection> {
+        Connection::connect(ConnectionOptions {
+            host: "127.0.0.1",
+            port,
+            user: "u",
+            password: "p",
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn err_packet_instead_of_greeting_is_a_server_error() {
+        // Pre-greeting errors carry no '#'/SQLSTATE (no capabilities agreed yet).
+        let mut packet = vec![0xFF];
+        packet.extend_from_slice(&1040u16.to_le_bytes());
+        packet.extend_from_slice(b"Too many connections");
+
+        let err = connect_to(fake_server(packet).await).await.err().unwrap();
+        match err {
+            MySqlError::Server(e) => {
+                assert_eq!(e.code, 1040);
+                assert_eq!(e.message, "Too many connections");
+            }
+            other => panic!("expected MySqlError::Server, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn non_v10_greeting_is_still_unsupported_protocol() {
+        let err = connect_to(fake_server(vec![9, b'x', 0]).await)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, MySqlError::UnsupportedProtocol(9)), "{err:?}");
     }
 }

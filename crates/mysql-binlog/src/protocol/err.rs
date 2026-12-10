@@ -81,15 +81,17 @@ impl ErrPacket {
 
 impl fmt::Display for ErrPacket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.sql_state.is_empty() {
-            write!(f, "ERROR {}: {}", self.code, self.message)
-        } else {
-            write!(
-                f,
-                "ERROR {} ({}): {}",
-                self.code, self.sql_state, self.message
-            )
+        // Mirrors the mysql client: `ERROR 1045 (28000): Access denied…`.
+        // SQLSTATE and message are both optional on the wire, so each part
+        // is printed only when present (no dangling "()" or ": ").
+        write!(f, "ERROR {}", self.code)?;
+        if !self.sql_state.is_empty() {
+            write!(f, " ({})", self.sql_state)?;
         }
+        if !self.message.is_empty() {
+            write!(f, ": {}", self.message)?;
+        }
+        Ok(())
     }
 }
 
@@ -139,5 +141,35 @@ mod tests {
             ErrPacket::into_error(&[0xFF]),
             MySqlError::ProtocolViolation(_)
         ));
+    }
+
+    #[test]
+    fn display_omits_missing_parts() {
+        let err = |sql_state: &str, message: &str| ErrPacket {
+            code: 1040,
+            sql_state: sql_state.into(),
+            message: message.into(),
+        };
+        assert_eq!(
+            err("08004", "Too many connections").to_string(),
+            "ERROR 1040 (08004): Too many connections"
+        );
+        assert_eq!(
+            err("", "Too many connections").to_string(),
+            "ERROR 1040: Too many connections"
+        );
+        assert_eq!(err("08004", "").to_string(), "ERROR 1040 (08004)");
+        assert_eq!(err("", "").to_string(), "ERROR 1040");
+    }
+
+    #[test]
+    fn parses_code_only_err_packet() {
+        let mut bytes = vec![0xFF];
+        bytes.extend_from_slice(&1054u16.to_le_bytes());
+        let err = ErrPacket::parse(&bytes).unwrap();
+        assert_eq!(
+            (err.code, err.sql_state.as_str(), err.message.as_str()),
+            (1054, "", "")
+        );
     }
 }
