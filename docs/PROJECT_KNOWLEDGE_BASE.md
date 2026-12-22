@@ -321,6 +321,7 @@ Each bug found is fixed under the project's fix-every-bug rule. The ones below a
 | Source settings | `binlog_checksum=NONE` and `PARTIAL_JSON` are rejected instead of supported; event CRCs are not verified | Phase 1 |
 | Charsets | Charsets other than utf8/latin1/binary arrive as `Bytes`, and sinks need the collation to interpret them | Schema records carry the collation |
 | Connection | No TLS, no reconnect or backoff | Phase 1 / operations milestone |
+| Connection | **No timeouts.** Connecting, the handshake and binlog reads wait forever, so a peer that accepts TCP but never answers hangs the engine silently. Seen 2026-12-22 when another local program held the configured port: stuck after `TCP connection established` for minutes, with nothing logged | Phase 1: connect and handshake timeouts; treat the binlog stream as dead if nothing (not even a heartbeat) arrives within about 2 × `heartbeat_interval_secs` |
 | Product | No ClickHouse sink, no `apply` command, no initial snapshot, no trail retention or purge, no metrics | Roadmap |
 
 ---
@@ -359,6 +360,7 @@ crates/mysql-binlog/              protocol; tests/live_mysql.rs = live server te
 crates/trail/                     changetrail-storage
 crates/capture/                   changetrail-capture
 crates/cli/                       changetrail binary (main.rs, config.rs)
+README.md                         project front page (GitHub)
 docs/PROJECT_KNOWLEDGE_BASE.md    this file
 docs/learning/                    design history and investigations
 ```
