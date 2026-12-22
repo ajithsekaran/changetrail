@@ -1,8 +1,10 @@
-# mysql-engine: Project Knowledge Base
+# changetrail: Project Knowledge Base
 
 > **Last verified:** 2026-12-04 against commit `c020fd4` (end of Phase 0)
 > **Toolchain:** Rust 2021 edition, stable `rustc`
 > **License:** MIT OR Apache-2.0
+
+> **Name:** the project was renamed from `mysql-engine` to **changetrail** on 2026-12-22. Learning notes written earlier use the old names: `mysql-engine` → `changetrail` (binary), `cdc-core` → `changetrail-core`, `cdc-trail` → `changetrail-storage`, `cdc-capture` → `changetrail-capture`, and `MYSQL_ENGINE_*` → `CHANGETRAIL_*`.
 
 This document describes the system **as it is now**: what each part does, how data flows, what is guaranteed and what isn't. For *why* things changed, see the learning notes in [`docs/learning/`](learning/). When code and this document disagree, the code wins; please update this file in the same commit.
 
@@ -10,7 +12,7 @@ This document describes the system **as it is now**: what each part does, how da
 
 ## 1. What this is
 
-`mysql-engine` is a change data capture (CDC) engine written in Rust. It connects to MySQL as a replica, reads the row-based binary log directly over the MySQL wire protocol, rebuilds committed transactions, and writes them to **local, append-only, checksummed trail files**. Downstream consumers read the trail at their own pace, each with its own saved cursor.
+`changetrail` is a change data capture (CDC) engine written in Rust. It connects to MySQL as a replica, reads the row-based binary log directly over the MySQL wire protocol, rebuilds committed transactions, and writes them to **local, append-only, checksummed trail files**. Downstream consumers read the trail at their own pace, each with its own saved cursor.
 
 It is modelled on Oracle GoldenGate's capture → trail → apply split: no Kafka, no ZooKeeper, no external broker.
 
@@ -44,18 +46,18 @@ The MySQL user needs `REPLICATION SLAVE`, `REPLICATION CLIENT` and enough read a
 ### 2.2 Run
 
 ```sh
-cp config/mysql-engine.example.toml mysql-engine.toml   # git-ignored
-export MYSQL_ENGINE_SOURCE__PASSWORD='...'              # keep secrets out of files
-cargo run -p mysql-engine -- check-config               # show resolved config (password redacted)
-cargo run -p mysql-engine -- capture                    # stream changes into the trail
-RUST_LOG=debug cargo run -p mysql-engine -- capture     # verbose logging
+cp config/changetrail.example.toml changetrail.toml   # git-ignored
+export CHANGETRAIL_SOURCE__PASSWORD='...'              # keep secrets out of files
+cargo run -p changetrail -- check-config               # show resolved config (password redacted)
+cargo run -p changetrail -- capture                    # stream changes into the trail
+RUST_LOG=debug cargo run -p changetrail -- capture     # verbose logging
 ```
 
 ### 2.3 Test
 
 ```sh
 cargo test --workspace                       # 74 unit tests, no server needed
-MYSQL_ENGINE_TEST_PASSWORD=password \
+CHANGETRAIL_TEST_MYSQL_PASSWORD=password \
   cargo test -p mysql-binlog --test live_mysql -- --ignored   # 3 tests against a real MySQL
 ```
 
@@ -68,23 +70,23 @@ MYSQL_ENGINE_TEST_PASSWORD=password \
 The project is a Cargo workspace. Each crate is a layer with a dependency boundary the compiler enforces:
 
 ```text
-mysql-engine (binary, crates/cli)
- ├─► cdc-capture ──► mysql-binlog ──► cdc-core
- │        └────────► cdc-trail ─────► cdc-core
+changetrail (binary, crates/cli)
+ ├─► changetrail-capture ──► mysql-binlog ──► changetrail-core
+ │        └────────► changetrail-storage ─────► changetrail-core
  ├─► mysql-binlog
- └─► cdc-trail
+ └─► changetrail-storage
 ```
 
 | Crate (package) | Folder | Responsibility | Must not depend on |
 |---|---|---|---|
-| `cdc-core` | `crates/core` | The source- and target-neutral data model (`RowValue` and its temporal types) | anything else in the workspace |
+| `changetrail-core` | `crates/core` | The source- and target-neutral data model (`RowValue` and its temporal types) | anything else in the workspace |
 | `mysql-binlog` | `crates/mysql-binlog` | MySQL wire protocol: framing, handshake and auth, queries, replica registration, binlog event and row decoding | trail, capture |
-| `cdc-trail` | `crates/trail` | Trail storage: record format, segment writer, reader, consumer cursors | MySQL code |
-| `cdc-capture` | `crates/capture` | Turns binlog events into committed transactions, maps them to trail records, checkpoints progress | — |
-| `mysql-engine` | `crates/cli` | The program: command-line interface, config, startup checks, capture loop, demo consumer | — |
+| `changetrail-storage` | `crates/trail` | Trail storage: record format, segment writer, reader, consumer cursors | MySQL code |
+| `changetrail-capture` | `crates/capture` | Turns binlog events into committed transactions, maps them to trail records, checkpoints progress | — |
+| `changetrail` | `crates/cli` | The program: command-line interface, config, startup checks, capture loop, demo consumer | — |
 
 Two rules keep this clean:
-- **Targets must never depend on `mysql-binlog`.** A future `sink-clickhouse` crate depends only on `cdc-trail` and `cdc-core`. That keeps every target independent of the source database.
+- **Targets must never depend on `mysql-binlog`.** A future `sink-clickhouse` crate depends only on `changetrail-storage` and `changetrail-core`. That keeps every target independent of the source database.
 - **Each library crate has its own error type** (`MySqlError`, `TrailError`, `CaptureError`). Errors convert upward with `#[from]`, and the binary uses `anyhow`.
 
 All dependency versions are declared once in the root `Cargo.toml` under `[workspace.dependencies]`; crates opt in with `dep.workspace = true`. Every crate is `publish = false` until final crate names are chosen.
@@ -114,7 +116,7 @@ All dependency versions are declared once in the root `Cargo.toml` under `[works
 
 ---
 
-## 4. `cdc-core`: the value model
+## 4. `changetrail-core`: the value model
 
 `RowValue` ([`crates/core/src/value.rs`](../crates/core/src/value.rs)) is the one type every crate agrees on for a column value. It follows three design rules:
 
@@ -191,7 +193,7 @@ Any other type code is an error that stops capture, rather than being skipped an
 
 ---
 
-## 6. `cdc-capture`: transactions and checkpoints
+## 6. `changetrail-capture`: transactions and checkpoints
 
 **`TransactionAccumulator`** ([`cdc.rs`](../crates/capture/src/cdc.rs)) keeps the open transaction and a map from `table_id` to `TableMapEvent`.
 - `BEGIN` opens a transaction. A second `BEGIN` while one is open logs a warning and drops the earlier changes.
@@ -205,7 +207,7 @@ Any other type code is an error that stops capture, rather than being skipped an
 
 ---
 
-## 7. `cdc-trail`: the trail storage engine
+## 7. `changetrail-storage`: the trail storage engine
 
 ### 7.1 Record format (version `CDC2`)
 
@@ -248,16 +250,16 @@ Offset   Size   Field         Encoding
 
 ---
 
-## 8. `mysql-engine`: the program
+## 8. `changetrail`: the program
 
 ### 8.1 Commands and configuration
 
 ```text
-mysql-engine [-c <file>] capture        run the capture pipeline
-mysql-engine [-c <file>] check-config   validate config and print it (secrets redacted)
+changetrail [-c <file>] capture        run the capture pipeline
+changetrail [-c <file>] check-config   validate config and print it (secrets redacted)
 ```
 
-Settings are resolved in layers: **built-in defaults < TOML file < `MYSQL_ENGINE_*` environment variables**. Nested keys use a double underscore, for example `MYSQL_ENGINE_SOURCE__PASSWORD`. The config file is chosen with `-c` or `MYSQL_ENGINE_CONFIG`, defaulting to `mysql-engine.toml`. Unknown keys are rejected. The password is a `Secret`, which prints as `***`. See [`config/mysql-engine.example.toml`](../config/mysql-engine.example.toml).
+Settings are resolved in layers: **built-in defaults < TOML file < `CHANGETRAIL_*` environment variables**. Nested keys use a double underscore, for example `CHANGETRAIL_SOURCE__PASSWORD`. The config file is chosen with `-c` or `CHANGETRAIL_CONFIG`, defaulting to `changetrail.toml`. Unknown keys are rejected. The password is a `Secret`, which prints as `***`. See [`config/changetrail.example.toml`](../config/changetrail.example.toml).
 
 | Section | Keys (default) |
 |---|---|
@@ -351,14 +353,14 @@ Each bug found is fixed under the project's fix-every-bug rule. The ones below a
 
 ```text
 .github/workflows/ci.yml          CI
-config/mysql-engine.example.toml  annotated example config
-crates/core/                      cdc-core (RowValue)
+config/changetrail.example.toml  annotated example config
+crates/core/                      changetrail-core (RowValue)
 crates/mysql-binlog/              protocol; tests/live_mysql.rs = live server tests
-crates/trail/                     cdc-trail
-crates/capture/                   cdc-capture
-crates/cli/                       mysql-engine binary (main.rs, config.rs)
+crates/trail/                     changetrail-storage
+crates/capture/                   changetrail-capture
+crates/cli/                       changetrail binary (main.rs, config.rs)
 docs/PROJECT_KNOWLEDGE_BASE.md    this file
 docs/learning/                    design history and investigations
 ```
 
-Runtime files (git-ignored): `mysql-engine.toml`, `checkpoint.json`, `data/`.
+Runtime files (git-ignored): `changetrail.toml`, `checkpoint.json`, `data/`.

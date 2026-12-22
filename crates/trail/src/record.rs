@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use crate::crc::crc32;
 use crate::error::{Result, TrailError};
-use cdc_core::RowValue;
+use changetrail_core::RowValue;
 
 /// Magic 4-byte marker at the start of every trail record: "CDC" + format version.
 ///

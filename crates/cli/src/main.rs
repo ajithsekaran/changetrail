@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
-use cdc_capture::{Checkpoint, CheckpointManager, TransactionAccumulator};
-use cdc_trail::{TrailReader, TrailWriter};
+use changetrail_capture::{Checkpoint, CheckpointManager, TransactionAccumulator};
+use changetrail_storage::{TrailReader, TrailWriter};
 use clap::{Parser, Subcommand};
 use mysql_binlog::network;
 use mysql_binlog::protocol::constants::*;
@@ -28,8 +28,8 @@ struct Cli {
         short,
         long,
         global = true,
-        env = "MYSQL_ENGINE_CONFIG",
-        default_value = "mysql-engine.toml"
+        env = "CHANGETRAIL_CONFIG",
+        default_value = "changetrail.toml"
     )]
     config: PathBuf,
 

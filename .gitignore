@@ -4,4 +4,4 @@ data/
 *.dat
 
 # Local runtime configuration (may contain secrets)
-/mysql-engine.toml
+/changetrail.toml

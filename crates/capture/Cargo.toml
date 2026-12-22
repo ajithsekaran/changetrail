@@ -1,5 +1,5 @@
 [package]
-name = "cdc-capture"
+name = "changetrail-capture"
 description = "Reconstructs committed transactions from MySQL binlog events and checkpoints progress"
 version.workspace = true
 edition.workspace = true
@@ -7,9 +7,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
-cdc-core.workspace = true
+changetrail-core.workspace = true
 mysql-binlog.workspace = true
-cdc-trail.workspace = true
+changetrail-storage.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 serde.workspace = true

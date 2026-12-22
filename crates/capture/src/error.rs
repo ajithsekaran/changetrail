@@ -1,4 +1,4 @@
-use cdc_trail::TrailError;
+use changetrail_storage::TrailError;
 use mysql_binlog::MySqlError;
 use thiserror::Error;
 

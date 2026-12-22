@@ -4,11 +4,11 @@
 //! against a disposable server with:
 //!
 //! ```sh
-//! MYSQL_ENGINE_TEST_PASSWORD=password cargo test -p mysql-binlog --test live_mysql -- --ignored
+//! CHANGETRAIL_TEST_MYSQL_PASSWORD=password cargo test -p mysql-binlog --test live_mysql -- --ignored
 //! ```
 //!
-//! Optional: `MYSQL_ENGINE_TEST_HOST` (default 127.0.0.1),
-//! `MYSQL_ENGINE_TEST_PORT` (3306), `MYSQL_ENGINE_TEST_USER` (root).
+//! Optional: `CHANGETRAIL_TEST_MYSQL_HOST` (default 127.0.0.1),
+//! `CHANGETRAIL_TEST_MYSQL_PORT` (3306), `CHANGETRAIL_TEST_MYSQL_USER` (root).
 //! The server's `max_allowed_packet` must be at least 32 MiB (MySQL 8.0
 //! defaults to 64 MiB).
 
@@ -18,14 +18,14 @@ use mysql_binlog::{Connection, ConnectionOptions};
 const MAX_FRAME: usize = 0xFF_FFFF;
 
 async fn connect() -> Connection {
-    let host = std::env::var("MYSQL_ENGINE_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let port = std::env::var("MYSQL_ENGINE_TEST_PORT")
+    let host = std::env::var("CHANGETRAIL_TEST_MYSQL_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port = std::env::var("CHANGETRAIL_TEST_MYSQL_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(3306);
-    let user = std::env::var("MYSQL_ENGINE_TEST_USER").unwrap_or_else(|_| "root".into());
-    let password = std::env::var("MYSQL_ENGINE_TEST_PASSWORD")
-        .expect("set MYSQL_ENGINE_TEST_PASSWORD to run the live MySQL tests");
+    let user = std::env::var("CHANGETRAIL_TEST_MYSQL_USER").unwrap_or_else(|_| "root".into());
+    let password = std::env::var("CHANGETRAIL_TEST_MYSQL_PASSWORD")
+        .expect("set CHANGETRAIL_TEST_MYSQL_PASSWORD to run the live MySQL tests");
     Connection::connect(ConnectionOptions {
         host: &host,
         port,

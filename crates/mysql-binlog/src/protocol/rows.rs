@@ -22,7 +22,7 @@
 //! old decoder returned values by position, so with a partial image the
 //! names were shifted onto the wrong values.
 
-use cdc_core::{Date, DateTime, RowValue, Time, Timestamp};
+use changetrail_core::{Date, DateTime, RowValue, Time, Timestamp};
 
 use crate::errors::{MySqlError, Result};
 use crate::protocol::charset::{self, Encoding};

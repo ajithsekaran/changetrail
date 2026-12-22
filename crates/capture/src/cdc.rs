@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use cdc_core::RowValue;
-use cdc_trail::{Operation, SourceCoordinates, TrailRecord};
+use changetrail_core::RowValue;
+use changetrail_storage::{Operation, SourceCoordinates, TrailRecord};
 use mysql_binlog::protocol::constants::*;
 use mysql_binlog::protocol::packets::{BinlogEventHeader, QueryEvent, XidEvent};
 use mysql_binlog::protocol::rows::{RowImage, RowsEvent, RowsEventHeader};
@@ -452,7 +452,7 @@ mod tests {
 
     #[test]
     fn test_transaction_to_trail_records_roundtrip() {
-        use cdc_trail::{RecordPayload, TrailReader, TrailWriter};
+        use changetrail_storage::{RecordPayload, TrailReader, TrailWriter};
         use std::fs;
 
         let test_dir = std::env::temp_dir().join(format!("tx_trail_test_{}", std::process::id()));

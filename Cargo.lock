@@ -116,11 +116,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ae3f5d315924270530207e2a68396c3cc547f6dca3fbdca317cfb1a51edb593"
 
 [[package]]
-name = "cdc-capture"
+name = "cfg-if"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
+
+[[package]]
+name = "changetrail"
 version = "0.1.0"
 dependencies = [
- "cdc-core",
- "cdc-trail",
+ "anyhow",
+ "changetrail-capture",
+ "changetrail-storage",
+ "clap",
+ "figment",
+ "mysql-binlog",
+ "serde",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "changetrail-capture"
+version = "0.1.0"
+dependencies = [
+ "changetrail-core",
+ "changetrail-storage",
  "mysql-binlog",
  "serde",
  "serde_json",
@@ -129,7 +152,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "cdc-core"
+name = "changetrail-core"
 version = "0.1.0"
 dependencies = [
  "hex",
@@ -138,21 +161,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "cdc-trail"
+name = "changetrail-storage"
 version = "0.1.0"
 dependencies = [
- "cdc-core",
+ "changetrail-core",
  "serde",
  "serde_json",
  "thiserror",
  "tracing",
 ]
-
-[[package]]
-name = "cfg-if"
-version = "1.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "clap"
@@ -435,7 +452,7 @@ dependencies = [
 name = "mysql-binlog"
 version = "0.1.0"
 dependencies = [
- "cdc-core",
+ "changetrail-core",
  "rand",
  "rsa",
  "sha1",
@@ -443,23 +460,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "mysql-engine"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cdc-capture",
- "cdc-trail",
- "clap",
- "figment",
- "mysql-binlog",
- "serde",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

@@ -1,19 +1,19 @@
 [package]
-name = "mysql-engine"
-description = "MySQL change-data-capture engine command-line application"
+name = "changetrail"
+description = "changetrail: change data capture from MySQL into durable, replayable trail files"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
 [[bin]]
-name = "mysql-engine"
+name = "changetrail"
 path = "src/main.rs"
 
 [dependencies]
 mysql-binlog.workspace = true
-cdc-trail.workspace = true
-cdc-capture.workspace = true
+changetrail-storage.workspace = true
+changetrail-capture.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 tracing.workspace = true

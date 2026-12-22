@@ -12,10 +12,10 @@ license = "MIT OR Apache-2.0"
 # `<dep>.workspace = true`, so versions can never drift between crates.
 [workspace.dependencies]
 # Internal crates
-cdc-core = { path = "crates/core" }
+changetrail-core = { path = "crates/core" }
 mysql-binlog = { path = "crates/mysql-binlog" }
-cdc-trail = { path = "crates/trail" }
-cdc-capture = { path = "crates/capture" }
+changetrail-storage = { path = "crates/trail" }
+changetrail-capture = { path = "crates/capture" }
 
 # External crates
 tokio = { version = "1", features = ["net", "io-util", "rt-multi-thread", "macros", "signal", "time"] }

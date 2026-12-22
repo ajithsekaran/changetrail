@@ -1,22 +1,22 @@
-# mysql-engine configuration
+# changetrail configuration
 #
-# Copy to `mysql-engine.toml` (git-ignored) and adjust, or point to any file
-# with `--config <path>` / MYSQL_ENGINE_CONFIG.
+# Copy to `changetrail.toml` (git-ignored) and adjust, or point to any file
+# with `--config <path>` / CHANGETRAIL_CONFIG.
 #
 # Every key can be overridden by an environment variable: prefix
-# MYSQL_ENGINE_, uppercase, and `__` between section and key, e.g.
-#   MYSQL_ENGINE_SOURCE__PASSWORD=secret
-#   MYSQL_ENGINE_TRAIL__DIR=/var/lib/mysql-engine/trail
+# CHANGETRAIL_, uppercase, and `__` between section and key, e.g.
+#   CHANGETRAIL_SOURCE__PASSWORD=secret
+#   CHANGETRAIL_TRAIL__DIR=/var/lib/changetrail/trail
 # Prefer the environment for secrets so they never live in a file.
 #
 # Check the resolved result (secrets redacted) with:
-#   mysql-engine check-config
+#   changetrail check-config
 
 [source]
 host = "127.0.0.1"
 port = 3306
 user = "root"
-# password = ""                 # better: MYSQL_ENGINE_SOURCE__PASSWORD
+# password = ""                 # better: CHANGETRAIL_SOURCE__PASSWORD
 # Replica server_id: non-zero and unique among all replicas of this server.
 server_id = 999
 

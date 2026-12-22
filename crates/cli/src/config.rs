@@ -3,9 +3,9 @@
 //! Settings are resolved in layers, later layers overriding earlier ones:
 //!
 //! 1. Built-in defaults (the `Default` impls / `#[serde(default)]` below)
-//! 2. The TOML config file (`--config`, default `mysql-engine.toml`)
-//! 3. Environment variables prefixed `MYSQL_ENGINE_`, with `__` separating
-//!    nested keys, e.g. `MYSQL_ENGINE_SOURCE__PASSWORD=secret` overrides
+//! 2. The TOML config file (`--config`, default `changetrail.toml`)
+//! 3. Environment variables prefixed `CHANGETRAIL_`, with `__` separating
+//!    nested keys, e.g. `CHANGETRAIL_SOURCE__PASSWORD=secret` overrides
 //!    `[source] password`.
 //!
 //! Secrets should normally come from the environment so they never need to
@@ -15,13 +15,13 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
-use cdc_trail::SyncPolicy;
+use changetrail_storage::SyncPolicy;
 use figment::providers::{Env, Format, Toml};
 use figment::Figment;
 use serde::{Deserialize, Serialize};
 
 /// Prefix for environment-variable overrides.
-pub const ENV_PREFIX: &str = "MYSQL_ENGINE_";
+pub const ENV_PREFIX: &str = "CHANGETRAIL_";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -94,7 +94,7 @@ impl From<SyncPolicyConfig> for SyncPolicy {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LogConfig {
-    /// `tracing` filter directive, e.g. `info` or `info,cdc_capture=debug`.
+    /// `tracing` filter directive, e.g. `info` or `info,changetrail_capture=debug`.
     /// The `RUST_LOG` environment variable takes precedence when set.
     pub filter: String,
 }
@@ -160,7 +160,7 @@ impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         if !path.exists() && std::env::var_os(format!("{ENV_PREFIX}SOURCE__USER")).is_none() {
             bail!(
-                "config file '{}' not found (copy config/mysql-engine.example.toml to get started)",
+                "config file '{}' not found (copy config/changetrail.example.toml to get started)",
                 path.display()
             );
         }
@@ -300,10 +300,10 @@ mod tests {
     #[allow(clippy::result_large_err)]
     fn env_overrides_file() {
         figment::Jail::expect_with(|jail| {
-            jail.create_file("mysql-engine.toml", MINIMAL)?;
-            jail.set_env("MYSQL_ENGINE_SOURCE__PASSWORD", "from-env");
-            jail.set_env("MYSQL_ENGINE_SOURCE__PORT", "3307");
-            let c = Config::load(Path::new("mysql-engine.toml")).map_err(|e| e.to_string())?;
+            jail.create_file("changetrail.toml", MINIMAL)?;
+            jail.set_env("CHANGETRAIL_SOURCE__PASSWORD", "from-env");
+            jail.set_env("CHANGETRAIL_SOURCE__PORT", "3307");
+            let c = Config::load(Path::new("changetrail.toml")).map_err(|e| e.to_string())?;
             assert_eq!(c.source.password.expose(), "from-env");
             assert_eq!(c.source.port, 3307);
             Ok(())

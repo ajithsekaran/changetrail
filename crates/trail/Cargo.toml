@@ -1,5 +1,5 @@
 [package]
-name = "cdc-trail"
+name = "changetrail-storage"
 description = "Append-only, checksummed trail file storage with independent consumer cursors"
 version.workspace = true
 edition.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-cdc-core.workspace = true
+changetrail-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 serde.workspace = true

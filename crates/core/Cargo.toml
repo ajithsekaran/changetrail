@@ -1,5 +1,5 @@
 [package]
-name = "cdc-core"
+name = "changetrail-core"
 description = "Source/target-agnostic data model (column values) shared across the CDC engine"
 version.workspace = true
 edition.workspace = true
