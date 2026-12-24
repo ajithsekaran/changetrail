@@ -28,7 +28,6 @@ heartbeat_interval_secs = 5
 dir = "data/trail"
 max_segment_size_mb = 128
 # on_commit (default): fsync at every transaction commit
-# every_record:        fsync after every record (slowest, safest)
 # none:                leave flushing to the OS (fastest, may lose data on power loss)
 sync_policy = "on_commit"
 

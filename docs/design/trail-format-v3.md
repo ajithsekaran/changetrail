@@ -76,15 +76,17 @@ Earlier I suggested splitting large values across several records. I now think i
 
 **Choice:** one record per row, with a body of up to **1 GiB + 1 MiB** (the extra MiB covers the headers around the largest MySQL value). The current 64 MiB cap exists only to avoid huge allocations when a length field is corrupt. v3 replaces it with a stronger check: a length is trusted only if the record fits **within the durable watermark** (D5), so a corrupt length can't trigger an allocation.
 
-Segment size stays a soft limit. A record larger than `max_segment_size` goes into a segment on its own. This is now documented behaviour, not an open item.
+Segment size stays a soft limit. The writer starts a new segment *after* a unit (D3) once the current one has reached `max_segment_size`, so a segment can exceed the limit by at most one unit, and a single huge unit never needs splitting. This is now documented behaviour, not an open item. *(Refined in step 3: rolling after a unit, rather than before it, means the writer never has to renumber a unit's LSNs to make room for the next segment's schema preamble.)*
 
 ### D3. The trail contains only whole, committed transactions
 
 GoldenGate trails work the same way. The rules are:
 
 - A transaction is written as `Begin, Change…, Commit` in one contiguous run, never interleaved with another, and only after MySQL committed it (at the `XID` event).
-- On startup, recovery truncates the newest segment back to the end of the **last complete `Commit`**. That removes both a half-written record and an unfinished transaction (B3).
-- A record that fails its checksum *before* the last complete `Commit` is never truncated. Capture stops with an error that gives the segment, offset and LSN (P5). The operator decides what to do. A planned `changetrail trail verify` command helps them inspect it.
+- More generally, the writer appends atomic **units**: a transaction, a standalone `Position` record, or a segment's schema preamble. The last frame of a unit carries the frame flag `END_OF_UNIT` (§4.2). The writer doesn't need to know what record types mean. *(Refined in step 3: earlier drafts recognised "terminator" record types instead.)*
+- On startup, recovery truncates the newest segment back to the end of the **last complete unit**. That removes both a half-written record and an unfinished transaction (B3).
+- **What recovery may cut, precisely:** only bytes beyond `HEAD` (D5). No reader can have seen them, and capture resumes from the last unit that remains, so the source sends them again; cutting them loses nothing. Any damage *inside* `HEAD` stops the writer with an error that gives the segment and offset, and nothing is changed (P5). So does a `HEAD` that points beyond the complete units, because that means durable data is missing. The operator decides what to do; a planned `changetrail trail verify` command helps them inspect it.
+- A newest segment whose header never reached the disk (a crash while starting it) is removed, provided `HEAD` never pointed into it.
 
 ### D4. The trail is the checkpoint
 
@@ -106,7 +108,7 @@ Because the resume position and the data are made durable by the same fsync, a c
 
 This fixes B4. The writer keeps a small file, `trail/HEAD`, that tells readers **how far it is safe to read**. That is the end of the last transaction that has been both completely written and fsynced.
 
-- After each fsync, the writer overwrites `HEAD` in place with a 64-byte entry: `{seq, segment_id, end_offset, last_lsn, crc}`. `HEAD` holds two such entries and the writer alternates between them, so a write torn by a crash leaves the other one intact. Readers use the valid entry with the higher `seq`. Filesystems use the same trick for their superblocks.
+- After each fsync, the writer overwrites `HEAD` in place with a 64-byte entry: `{seq, segment_id, end_offset, last_lsn, crc}`. The byte layout is documented in `crates/trail/src/head.rs`. `HEAD` holds two such entries and the writer alternates between them, so a write torn by a crash leaves the other one intact. Readers use the valid entry with the higher `seq`. Filesystems use the same trick for their superblocks.
 - `HEAD` itself doesn't need an fsync. If the latest update is lost, the watermark is behind, which is safe: readers just see less. At startup, recovery rewrites it from the trail itself.
 - Readers never read beyond the watermark. As a result:
   - a reader never sees a transaction that a crash could still remove;
@@ -178,7 +180,7 @@ The version lives in the segment header, so records don't need their own magic b
 |---|---|---|
 | 0 | 4 | body length `N` (≤ 1 GiB + 1 MiB) |
 | 4 | 1 | record type |
-| 5 | 1 | flags (0, reserved) |
+| 5 | 1 | flags: bit 0 `END_OF_UNIT` (last frame of an atomic unit, D3); other bits 0 |
 | 6 | 2 | reserved (0) |
 | 8 | 8 | LSN |
 | 16 | N | body (see §4.3) |
@@ -283,7 +285,7 @@ The project isn't released yet, and the only CDC2 trails are on your laptop, so 
 |---|---|---|
 | 1 | `codec` module: varint, str, value tags, golden + property tests. Not wired into anything yet. | P1 (format) |
 | 2 | Segment header, record frame, CRC32C, `write_atomic`, writer `LOCK`, 128 MiB default. Fixes that also apply to the current CDC2 code land now: the lock, `write_atomic` for the cursor and checkpoint, the LSN gap, the directory fsync, and making a checkpoint failure stop capture (B1, done early because it was a one-line change). CDC2 records keep their IEEE CRC until step 3 replaces them, because changing it would make existing CDC2 files unreadable. | B1, B2, B5, B8, B9 |
-| 3 | Writer: transaction-atomic append, recovery to the last `Commit`, mid-file corruption fatal, `HEAD` watermark, truncate-at-every-byte test, writer refuses further writes after a failed one, `every_record` removed | P5, B3, B10 |
+| 3 | Writer: unit-atomic append (`END_OF_UNIT` flag), recovery to the last complete unit (truncating only beyond `HEAD`), mid-file corruption fatal, `HEAD` watermark, truncate-at-every-byte test, writer refuses further writes after a failed one, `every_record` removed | P5, B3, B10 |
 | 4 | Reader: watermark-bounded `next_transaction` / `commit`, cursor checks, schema preamble | B4 |
 | 5 | Capture: `TableSchema` from `TABLE_MAP` fingerprints, ordered `Image`s, `SourceInfo`, resume from trail, `Position` records, `start_position`, remove `checkpoint.json` | P2, P3, P4, B1, B6, B7 |
 | 6 | `changetrail trail dump` (JSON lines, for humans and debugging) and `changetrail trail verify` | (operations) |

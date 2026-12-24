@@ -77,7 +77,6 @@ pub struct TrailConfig {
 #[serde(rename_all = "snake_case")]
 pub enum SyncPolicyConfig {
     OnCommit,
-    EveryRecord,
     None,
 }
 
@@ -85,7 +84,6 @@ impl From<SyncPolicyConfig> for SyncPolicy {
     fn from(value: SyncPolicyConfig) -> Self {
         match value {
             SyncPolicyConfig::OnCommit => SyncPolicy::OnCommit,
-            SyncPolicyConfig::EveryRecord => SyncPolicy::EveryRecord,
             SyncPolicyConfig::None => SyncPolicy::None,
         }
     }
@@ -288,11 +286,19 @@ mod tests {
 
     #[test]
     fn sync_policy_parses_snake_case() {
-        let c = parse(&format!(
+        let c = parse(&format!("{MINIMAL}\n[trail]\nsync_policy = \"none\"\n")).unwrap();
+        assert!(matches!(c.trail.sync_policy, SyncPolicyConfig::None));
+    }
+
+    #[test]
+    fn removed_every_record_policy_is_rejected() {
+        // Removed in trail format v3: a whole transaction is the unit of
+        // recovery, so an fsync in the middle of one protects nothing.
+        let err = parse(&format!(
             "{MINIMAL}\n[trail]\nsync_policy = \"every_record\"\n"
         ))
-        .unwrap();
-        assert!(matches!(c.trail.sync_policy, SyncPolicyConfig::EveryRecord));
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("every_record"), "{err:#}");
     }
 
     #[test]

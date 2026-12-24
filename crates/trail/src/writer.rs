@@ -21,8 +21,6 @@ pub const SEGMENT_EXT: &str = ".dat";
 pub enum SyncPolicy {
     /// Flush and sync OS buffers to physical disk on every transaction COMMIT (recommended).
     OnCommit,
-    /// Flush and sync after every single record write (extreme durability, lower throughput).
-    EveryRecord,
     /// Rely on the operating system page cache to flush asynchronously (maximum throughput).
     None,
 }
@@ -159,7 +157,6 @@ impl TrailWriter {
 
         // Apply Durability Sync Policy
         let should_sync = match self.sync_policy {
-            SyncPolicy::EveryRecord => true,
             SyncPolicy::OnCommit => record.record_type == RecordType::Commit,
             SyncPolicy::None => false,
         };

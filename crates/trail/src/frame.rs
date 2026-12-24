@@ -3,7 +3,7 @@
 //! ```text
 //! offset 0   4  body length N
 //!        4   1  record type
-//!        5   1  flags (0)
+//!        5   1  flags (bit 0: END_OF_UNIT; other bits 0)
 //!        6   2  reserved (0)
 //!        8   8  LSN
 //!       16   N  body
@@ -13,7 +13,7 @@
 //! The frame knows nothing about what a body means; record types are
 //! interpreted one layer up. Its job is to say, for a run of bytes, whether
 //! it holds a complete frame whose checksum matches, an incomplete one, or
-//! something broken.
+//! something broken, and whether a frame closes an atomic unit.
 
 use crate::crc::crc32c;
 use crate::error::{Result, TrailError};
@@ -29,12 +29,81 @@ pub const FRAME_OVERHEAD: usize = FRAME_HEADER_LEN + FRAME_CRC_LEN;
 /// event) plus 1 MiB for the record fields around it (design D2).
 pub const MAX_BODY_LEN: usize = (1 << 30) + (1 << 20);
 
+/// Flag: this frame is the last one of an atomic unit (a transaction, a
+/// `Position` record, a segment preamble...). The writer appends whole
+/// units only, and recovery cuts the trail back to the end of the last
+/// frame carrying this flag (design D3).
+pub const FLAG_END_OF_UNIT: u8 = 0x01;
+
+/// Every flag this build understands.
+const KNOWN_FLAGS: u8 = FLAG_END_OF_UNIT;
+
+/// The fixed 16 bytes at the start of a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub body_len: usize,
+    pub record_type: u8,
+    pub flags: u8,
+    reserved: [u8; 2],
+    pub lsn: u64,
+}
+
+impl FrameHeader {
+    /// Reads the header fields. Fails only on a length no valid frame can
+    /// have; flags are checked separately by [`check_known`](Self::check_known)
+    /// once the CRC has passed.
+    pub fn parse(b: &[u8; FRAME_HEADER_LEN]) -> Result<Self> {
+        let body_len = u32::from_le_bytes(b[0..4].try_into().expect("4 bytes")) as usize;
+        if body_len > MAX_BODY_LEN {
+            return Err(TrailError::Corrupt(format!(
+                "frame length {body_len} exceeds the {MAX_BODY_LEN}-byte maximum"
+            )));
+        }
+        Ok(Self {
+            body_len,
+            record_type: b[4],
+            flags: b[5],
+            reserved: [b[6], b[7]],
+            lsn: u64::from_le_bytes(b[8..16].try_into().expect("8 bytes")),
+        })
+    }
+
+    /// Size of the whole frame on disk.
+    pub fn frame_len(&self) -> usize {
+        FRAME_OVERHEAD + self.body_len
+    }
+
+    pub fn ends_unit(&self) -> bool {
+        self.flags & FLAG_END_OF_UNIT != 0
+    }
+
+    /// After the CRC has matched: rejects flag or reserved bits this build
+    /// doesn't know. The bytes are intact, so that means "written by a newer
+    /// version" (`Incompatible`), not damage.
+    pub fn check_known(&self) -> Result<()> {
+        if self.flags & !KNOWN_FLAGS != 0 || self.reserved != [0, 0] {
+            return Err(TrailError::Incompatible(format!(
+                "frame at LSN {} has flags 0x{:02X} / reserved {:02X?} set that this build doesn't know",
+                self.lsn, self.flags, self.reserved
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// A complete, checksum-verified frame, borrowing its body from the input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frame<'a> {
     pub record_type: u8,
+    pub flags: u8,
     pub lsn: u64,
     pub body: &'a [u8],
+}
+
+impl Frame<'_> {
+    pub fn ends_unit(&self) -> bool {
+        self.flags & FLAG_END_OF_UNIT != 0
+    }
 }
 
 /// Result of looking for a frame at the start of a buffer.
@@ -76,8 +145,8 @@ impl FrameStart {
     /// Fills in the header and appends the CRC. If the body is too large,
     /// `out` is restored to how it was before [`begin`](Self::begin) and an
     /// error is returned.
-    pub fn finish(self, out: &mut Vec<u8>, record_type: u8, lsn: u64) -> Result<()> {
-        self.finish_with_limit(out, record_type, lsn, MAX_BODY_LEN)
+    pub fn finish(self, out: &mut Vec<u8>, record_type: u8, flags: u8, lsn: u64) -> Result<()> {
+        self.finish_with_limit(out, record_type, flags, lsn, MAX_BODY_LEN)
     }
 
     /// Drops a started frame, e.g. because encoding its body failed.
@@ -89,9 +158,11 @@ impl FrameStart {
         self,
         out: &mut Vec<u8>,
         record_type: u8,
+        flags: u8,
         lsn: u64,
         max_body: usize,
     ) -> Result<()> {
+        debug_assert_eq!(flags & !KNOWN_FLAGS, 0, "unknown frame flags");
         let s = self.start;
         let body_len = out
             .len()
@@ -107,7 +178,7 @@ impl FrameStart {
         let len = u32::try_from(body_len).expect("body length fits in u32");
         out[s..s + 4].copy_from_slice(&len.to_le_bytes());
         out[s + 4] = record_type;
-        out[s + 5] = 0; // flags
+        out[s + 5] = flags;
         out[s + 6..s + 8].copy_from_slice(&[0, 0]); // reserved
         out[s + 8..s + 16].copy_from_slice(&lsn.to_le_bytes());
         let crc = crc32c(&out[s..]);
@@ -117,10 +188,10 @@ impl FrameStart {
 }
 
 /// Encodes a frame around an already-encoded body.
-pub fn encode(out: &mut Vec<u8>, record_type: u8, lsn: u64, body: &[u8]) -> Result<()> {
+pub fn encode(out: &mut Vec<u8>, record_type: u8, flags: u8, lsn: u64, body: &[u8]) -> Result<()> {
     let frame = FrameStart::begin(out);
     out.extend_from_slice(body);
-    frame.finish(out, record_type, lsn)
+    frame.finish(out, record_type, flags, lsn)
 }
 
 /// Looks for one frame at the start of `buf`. Never allocates.
@@ -132,22 +203,17 @@ pub fn encode(out: &mut Vec<u8>, record_type: u8, lsn: u64, body: &[u8]) -> Resu
 /// - `Err(Incompatible)`: checksum fine, but flag or reserved bits set that
 ///   this build doesn't know (written by a newer version).
 pub fn decode(buf: &[u8]) -> Result<Decoded<'_>> {
-    if buf.len() < FRAME_HEADER_LEN {
+    let Some(head_bytes) = buf.first_chunk::<FRAME_HEADER_LEN>() else {
         return Ok(Decoded::Incomplete {
             needed: FRAME_HEADER_LEN,
         });
-    }
-    let body_len = u32::from_le_bytes(buf[0..4].try_into().expect("4 bytes")) as usize;
-    if body_len > MAX_BODY_LEN {
-        return Err(TrailError::Corrupt(format!(
-            "frame length {body_len} exceeds the {MAX_BODY_LEN}-byte maximum"
-        )));
-    }
-    let total = FRAME_OVERHEAD + body_len;
+    };
+    let header = FrameHeader::parse(head_bytes)?;
+    let total = header.frame_len();
     if buf.len() < total {
         return Ok(Decoded::Incomplete { needed: total });
     }
-    let crc_at = FRAME_HEADER_LEN + body_len;
+    let crc_at = FRAME_HEADER_LEN + header.body_len;
     let stored = u32::from_le_bytes(buf[crc_at..total].try_into().expect("4 bytes"));
     let actual = crc32c(&buf[..crc_at]);
     if stored != actual {
@@ -155,17 +221,12 @@ pub fn decode(buf: &[u8]) -> Result<Decoded<'_>> {
             "frame CRC32C mismatch: stored 0x{stored:08X}, computed 0x{actual:08X}"
         )));
     }
-    if buf[5] != 0 || buf[6..8] != [0, 0] {
-        return Err(TrailError::Incompatible(format!(
-            "frame has flags 0x{:02X} / reserved {:02X?} set that this build doesn't know",
-            buf[5],
-            &buf[6..8]
-        )));
-    }
+    header.check_known()?;
     Ok(Decoded::Complete {
         frame: Frame {
-            record_type: buf[4],
-            lsn: u64::from_le_bytes(buf[8..16].try_into().expect("8 bytes")),
+            record_type: header.record_type,
+            flags: header.flags,
+            lsn: header.lsn,
             body: &buf[FRAME_HEADER_LEN..crc_at],
         },
         len: total,
@@ -178,7 +239,7 @@ mod tests {
 
     fn framed(record_type: u8, lsn: u64, body: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
-        encode(&mut out, record_type, lsn, body).unwrap();
+        encode(&mut out, record_type, 0, lsn, body).unwrap();
         out
     }
 
@@ -205,6 +266,7 @@ mod tests {
             let expected = Decoded::Complete {
                 frame: Frame {
                     record_type: 0x04,
+                    flags: 0,
                     lsn: 99,
                     body,
                 },
@@ -274,7 +336,7 @@ mod tests {
     #[test]
     fn unknown_flags_with_valid_crc_are_incompatible() {
         let mut b = framed(1, 1, b"x");
-        b[5] = 0x01;
+        b[5] = 0x02; // 0x01 is END_OF_UNIT; 0x02 is not defined
         let crc_at = b.len() - FRAME_CRC_LEN;
         let crc = crc32c(&b[..crc_at]);
         b[crc_at..].copy_from_slice(&crc.to_le_bytes());
@@ -287,7 +349,7 @@ mod tests {
         let mut out = b"previous frame".to_vec();
         let frame = FrameStart::begin(&mut out);
         out.extend_from_slice(b"body");
-        frame.finish(&mut out, 7, 8).unwrap();
+        frame.finish(&mut out, 7, 0, 8).unwrap();
         assert_eq!(&out[..14], b"previous frame");
         assert_eq!(&out[14..], framed(7, 8, b"body"));
     }
@@ -298,7 +360,7 @@ mod tests {
         let mut out = b"earlier".to_vec();
         let frame = FrameStart::begin(&mut out);
         out.extend_from_slice(&[0; 11]);
-        let err = frame.finish_with_limit(&mut out, 1, 1, 10).unwrap_err();
+        let err = frame.finish_with_limit(&mut out, 1, 0, 1, 10).unwrap_err();
         assert!(err.to_string().contains("exceeds"), "{err}");
         assert_eq!(out, b"earlier");
     }
@@ -310,5 +372,23 @@ mod tests {
         out.extend_from_slice(b"half-encoded");
         frame.abandon(&mut out);
         assert_eq!(out, b"earlier");
+    }
+
+    #[test]
+    fn end_of_unit_flag_round_trips() {
+        let mut out = Vec::new();
+        encode(&mut out, 0x05, FLAG_END_OF_UNIT, 3, b"commit").unwrap();
+        assert_eq!(out[5], 0x01);
+        let Decoded::Complete { frame, .. } = decode(&out).unwrap() else {
+            panic!("expected a frame");
+        };
+        assert!(frame.ends_unit());
+        let header = FrameHeader::parse(out.first_chunk().unwrap()).unwrap();
+        assert!(header.ends_unit());
+        assert!(
+            !FrameHeader::parse(framed(1, 1, b"").first_chunk().unwrap())
+                .unwrap()
+                .ends_unit()
+        );
     }
 }

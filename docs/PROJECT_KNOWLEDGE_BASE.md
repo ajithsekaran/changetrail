@@ -230,7 +230,7 @@ Offset   Size   Field         Encoding
 ### 7.2 Writer
 
 - Segments are named `trail_000001.dat`, `trail_000002.dat` and so on. A new segment starts when the next record would push the current one past `max_segment_size_mb` (default 128) and the current one isn't empty.
-- **Sync policy:** `on_commit` (default) fsyncs at each Commit record, `every_record` fsyncs after every record, and `none` leaves flushing to the OS.
+- **Sync policy:** `on_commit` (default) fsyncs at each Commit record, and `none` leaves flushing to the OS. (`every_record` was removed with the v3 design: a whole transaction is the unit of recovery, so an fsync partway through one protects nothing.)
 - **Recovery on startup:** scans the newest segment.
   - A torn or corrupt record is truncated away, and appending resumes at the next LSN.
   - Data in an **incompatible format** (valid CRC but an unknown version or payload) is never truncated: startup fails with `TrailError::Incompatible` instead.

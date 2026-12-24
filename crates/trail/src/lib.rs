@@ -9,10 +9,13 @@ pub mod crc;
 pub mod error;
 pub mod frame;
 pub mod fsutil;
+pub mod head;
 pub mod lock;
 pub mod reader;
 pub mod record;
+pub mod scan;
 pub mod segment;
+pub mod v3;
 pub mod writer;
 
 pub use crc::{crc32, crc32c};

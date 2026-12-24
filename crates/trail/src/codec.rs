@@ -117,6 +117,12 @@ impl<'a> Encoder<'a> {
         self.u64(v.to_bits());
     }
 
+    /// Appends bytes exactly as given, with no length prefix (for bodies
+    /// that were encoded earlier).
+    pub fn raw(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
     /// Unsigned LEB128, shortest form.
     pub fn varint(&mut self, mut v: u64) {
         loop {

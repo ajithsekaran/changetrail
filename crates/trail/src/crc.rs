@@ -34,6 +34,13 @@ pub fn crc32c(data: &[u8]) -> u32 {
     ::crc32c::crc32c(data)
 }
 
+/// Continues a CRC-32C: `crc32c_append(crc32c(a), b) == crc32c(a ++ b)`.
+/// Lets a frame be checked in chunks without holding it all in memory.
+#[inline]
+pub fn crc32c_append(crc: u32, data: &[u8]) -> u32 {
+    ::crc32c::crc32c_append(crc, data)
+}
+
 /// Computes the standard IEEE 802.3 CRC32 checksum over the provided byte slice.
 #[inline]
 pub fn crc32(data: &[u8]) -> u32 {
@@ -65,5 +72,9 @@ mod tests {
         assert_eq!(crc32c(&[0xFFu8; 32]), 0x62A8_AB43);
         // A different polynomial from CRC-32 (IEEE), so the two never agree by design.
         assert_ne!(crc32c(b"123456789"), crc32(b"123456789"));
+        assert_eq!(
+            crc32c_append(crc32c(b"1234"), b"56789"),
+            crc32c(b"123456789")
+        );
     }
 }
