@@ -3,6 +3,7 @@ name = "changetrail-storage"
 description = "Append-only, checksummed trail file storage with independent consumer cursors"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 
@@ -12,6 +13,8 @@ thiserror.workspace = true
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+crc32c.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

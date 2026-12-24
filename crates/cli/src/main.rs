@@ -320,16 +320,17 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
                 Some(tx.xid),
                 Some(header.server_id),
             );
-            if let Err(e) = checkpoint_mgr.save(&cp) {
-                tracing::warn!("Failed to persist checkpoint: {}", e);
-            } else {
-                tracing::debug!(
-                    "💾 Checkpoint saved: file={}, pos={}, xid={}",
-                    cp.binlog_file,
-                    cp.binlog_pos,
-                    tx.xid
-                );
-            }
+            // A checkpoint that silently stops advancing would make the next
+            // restart re-capture everything since (defect B1): stop instead.
+            checkpoint_mgr
+                .save(&cp)
+                .context("saving the capture checkpoint")?;
+            tracing::debug!(
+                "💾 Checkpoint saved: file={}, pos={}, xid={}",
+                cp.binlog_file,
+                cp.binlog_pos,
+                tx.xid
+            );
         }
     }
 

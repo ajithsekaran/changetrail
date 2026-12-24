@@ -3,6 +3,7 @@ name = "changetrail-capture"
 description = "Reconstructs committed transactions from MySQL binlog events and checkpoints progress"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

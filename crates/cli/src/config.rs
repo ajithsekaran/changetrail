@@ -130,7 +130,7 @@ impl Default for TrailConfig {
     fn default() -> Self {
         Self {
             dir: PathBuf::from("data/trail"),
-            max_segment_size_mb: 20,
+            max_segment_size_mb: 128,
             sync_policy: SyncPolicyConfig::OnCommit,
         }
     }
@@ -262,7 +262,7 @@ mod tests {
         assert_eq!(c.source.port, 3306);
         assert_eq!(c.source.server_id, 4242);
         assert_eq!(c.trail.dir, PathBuf::from("data/trail"));
-        assert_eq!(c.trail.max_segment_size_bytes(), 20 * 1024 * 1024);
+        assert_eq!(c.trail.max_segment_size_bytes(), 128 * 1024 * 1024);
         assert!(matches!(c.trail.sync_policy, SyncPolicyConfig::OnCommit));
         assert_eq!(c.capture.heartbeat_interval_secs, 5);
     }

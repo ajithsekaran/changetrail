@@ -3,10 +3,12 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Result, TrailError};
+use crate::fsutil::sync_dir;
+use crate::lock::TrailLock;
 use crate::record::{RecordType, TrailRecord};
 
-/// Default maximum size for a trail segment before auto-rolling (20 MB).
-pub const DEFAULT_MAX_SEGMENT_SIZE: u64 = 20 * 1024 * 1024;
+/// Default maximum size for a trail segment before auto-rolling (128 MiB).
+pub const DEFAULT_MAX_SEGMENT_SIZE: u64 = 128 * 1024 * 1024;
 
 /// Prefix for trail segment files.
 pub const SEGMENT_PREFIX: &str = "trail_";
@@ -41,10 +43,13 @@ pub struct TrailWriter {
     current_segment_size: u64,
     /// Monotonically increasing next Log Sequence Number (LSN)
     next_lsn: u64,
+    /// Exclusive lock on the trail directory, held for the writer's lifetime
+    /// so a second writer can't interleave records into the same segment.
+    _lock: TrailLock,
 }
 
 impl TrailWriter {
-    /// Opens or initializes a TrailWriter in the specified directory using default 20MB segment size and OnCommit sync.
+    /// Opens or initializes a TrailWriter in the specified directory using the default 128 MiB segment size and OnCommit sync.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
         Self::open_with_options(dir, DEFAULT_MAX_SEGMENT_SIZE, SyncPolicy::OnCommit)
     }
@@ -59,6 +64,9 @@ impl TrailWriter {
         fs::create_dir_all(&dir).map_err(|e| {
             TrailError::Storage(format!("Failed to create trail directory {:?}: {}", dir, e))
         })?;
+
+        // Before touching any segment: refuse to run alongside another writer.
+        let lock = TrailLock::acquire(&dir)?;
 
         // 1. Discover existing segments in the directory
         let mut segment_ids = Self::list_segment_ids(&dir)?;
@@ -81,6 +89,7 @@ impl TrailWriter {
                             path, e
                         ))
                     })?;
+                Self::sync_new_entry(&dir)?;
                 (segment_id, file, 0u64, 1u64)
             } else {
                 // Warm restart: inspect the latest segment and perform crash-recovery validation
@@ -98,6 +107,19 @@ impl TrailWriter {
             current_file,
             current_segment_size,
             next_lsn,
+            _lock: lock,
+        })
+    }
+
+    /// Makes a newly created segment file's directory entry durable. Without
+    /// this, a power loss could lose the whole file, including transactions
+    /// that were fsynced into it (defect B9).
+    fn sync_new_entry(dir: &Path) -> Result<()> {
+        sync_dir(dir).map_err(|e| {
+            TrailError::Storage(format!(
+                "Failed to sync trail directory {}: {e}",
+                dir.display()
+            ))
         })
     }
 
@@ -106,12 +128,12 @@ impl TrailWriter {
     ///
     /// Returns `(segment_id, byte_offset)` pointing to where the record was written.
     pub fn append(&mut self, record: &mut TrailRecord) -> Result<(u64, u64)> {
-        // Assign monotonic LSN
+        // Encode with the next LSN, but only use it up once encoding has
+        // succeeded: a rejected record (e.g. too large) must not leave a gap
+        // in the LSN sequence (defect B8).
         record.lsn = self.next_lsn;
-        self.next_lsn += 1;
-
-        // Encode binary framed bytes
         let encoded = record.encode()?;
+        self.next_lsn += 1;
         let encoded_len = encoded.len() as u64;
 
         // Auto-roll to next segment if writing this record would exceed max_segment_size
@@ -169,6 +191,7 @@ impl TrailWriter {
                     next_path, e
                 ))
             })?;
+        Self::sync_new_entry(&self.dir)?;
 
         tracing::info!(
             "🔄 Rolled trail segment: {} -> {} (final size: {} bytes)",
@@ -511,6 +534,59 @@ mod tests {
         assert!(matches!(err, TrailError::Incompatible(_)), "{err}");
         assert_eq!(fs::read(&segment_path).unwrap(), v1, "segment was modified");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_writer_on_the_same_directory_is_refused() {
+        let dir = test_dir("locked");
+        let first = TrailWriter::open(&dir).unwrap();
+        let err = TrailWriter::open(&dir)
+            .err()
+            .expect("second writer must fail");
+        assert!(matches!(err, TrailError::Locked(_)), "{err}");
+
+        // The lock goes away with the writer, so a restart works.
+        drop(first);
+        TrailWriter::open(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejected_record_does_not_use_up_an_lsn() {
+        let dir = test_dir("lsn_gap");
+        let mut writer = TrailWriter::open(&dir).unwrap();
+
+        let mut ok = TrailRecord::new_begin(0, 0, 1, sample_source());
+        writer.append(&mut ok).unwrap();
+        assert_eq!(ok.lsn, 1);
+
+        // A value whose JSON encoding exceeds the 64 MiB CDC2 record limit.
+        let mut row = HashMap::new();
+        row.insert(
+            "big".to_string(),
+            changetrail_core::RowValue::Text("x".repeat(65 * 1024 * 1024)),
+        );
+        let mut too_big = TrailRecord::new_change(
+            0,
+            0,
+            Operation::Insert,
+            "db".into(),
+            "t".into(),
+            sample_source(),
+            None,
+            Some(row),
+        );
+        assert!(writer.append(&mut too_big).is_err());
+        assert_eq!(
+            writer.next_lsn(),
+            2,
+            "the failed record must not consume LSN 2"
+        );
+
+        let mut next = TrailRecord::new_commit(0, 0, 1, sample_source());
+        writer.append(&mut next).unwrap();
+        assert_eq!(next.lsn, 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

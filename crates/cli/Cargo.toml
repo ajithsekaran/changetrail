@@ -3,6 +3,7 @@ name = "changetrail"
 description = "changetrail: change data capture from MySQL into durable, replayable trail files"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

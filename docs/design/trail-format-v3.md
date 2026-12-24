@@ -29,8 +29,10 @@ While reading the code for this proposal I found more defects. None of them is i
 | B6 | Nothing records which MySQL server the trail came from. If capture is pointed at a different server with the same binlog file names, it resumes from a position that means nothing on that server. | the checkpoint has no server identity |
 | B7 | When the binlog is idle, the saved position never advances. If MySQL purges old binlogs in the meantime, the next restart fails with `ERROR 1236`. | position is saved only on commit |
 | B8 | An LSN is used up before the record is encoded, so a record that is too large leaves a gap in the LSN sequence. | `TrailWriter::append` |
+| B9 | When the writer creates a new segment file it never fsyncs the directory. After a power loss the new file's directory entry can be lost, taking with it transactions that were already fsynced into the file. Found in step 2. | `TrailWriter::open_with_options`, `roll_segment` |
+| B10 | After a failed write the writer carries on with a wrong segment size and offset. Capture exits on that error today, so only library users are affected. Found in step 2. | `TrailWriter::append` |
 
-The design below removes P1–P5 and B1–B8.
+The design below removes P1–P5 and B1–B10.
 
 ## 2. Goals and non-goals
 
@@ -280,8 +282,8 @@ The project isn't released yet, and the only CDC2 trails are on your laptop, so 
 | Step | Content | Fixes |
 |---|---|---|
 | 1 | `codec` module: varint, str, value tags, golden + property tests. Not wired into anything yet. | P1 (format) |
-| 2 | Segment header, record frame, CRC32C, `write_atomic`, writer `LOCK` | B2, B5, B8 |
-| 3 | Writer: transaction-atomic append, recovery to the last `Commit`, mid-file corruption fatal, `HEAD` watermark, truncate-at-every-byte test | P5, B3 |
+| 2 | Segment header, record frame, CRC32C, `write_atomic`, writer `LOCK`, 128 MiB default. Fixes that also apply to the current CDC2 code land now: the lock, `write_atomic` for the cursor and checkpoint, the LSN gap, the directory fsync, and making a checkpoint failure stop capture (B1, done early because it was a one-line change). CDC2 records keep their IEEE CRC until step 3 replaces them, because changing it would make existing CDC2 files unreadable. | B1, B2, B5, B8, B9 |
+| 3 | Writer: transaction-atomic append, recovery to the last `Commit`, mid-file corruption fatal, `HEAD` watermark, truncate-at-every-byte test, writer refuses further writes after a failed one, `every_record` removed | P5, B3, B10 |
 | 4 | Reader: watermark-bounded `next_transaction` / `commit`, cursor checks, schema preamble | B4 |
 | 5 | Capture: `TableSchema` from `TABLE_MAP` fingerprints, ordered `Image`s, `SourceInfo`, resume from trail, `Position` records, `start_position`, remove `checkpoint.json` | P2, P3, P4, B1, B6, B7 |
 | 6 | `changetrail trail dump` (JSON lines, for humans and debugging) and `changetrail trail verify` | (operations) |

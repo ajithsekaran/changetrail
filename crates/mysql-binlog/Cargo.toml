@@ -3,6 +3,7 @@ name = "mysql-binlog"
 description = "MySQL client/replication wire protocol, authentication and binlog event parsing"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

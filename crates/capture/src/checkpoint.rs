@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::PathBuf;
 
 use crate::error::{CaptureError, Result};
+use changetrail_storage::write_atomic;
 
 /// Represents persistent CDC progress coordinates.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -91,28 +91,12 @@ impl CheckpointManager {
             }
         }
 
-        // Write to temporary file in the same directory for atomic rename
-        let tmp_path = self.path.with_extension("tmp");
-        {
-            let mut file = File::create(&tmp_path).map_err(|e| {
-                CaptureError::Checkpoint(format!(
-                    "Failed to create temporary checkpoint file {:?}: {}",
-                    tmp_path, e
-                ))
-            })?;
-            file.write_all(json_data.as_bytes()).map_err(|e| {
-                CaptureError::Checkpoint(format!("Failed to write checkpoint data: {}", e))
-            })?;
-            file.flush().map_err(|e| {
-                CaptureError::Checkpoint(format!("Failed to flush checkpoint data: {}", e))
-            })?;
-        }
-
-        // Atomically rename tmp file over target checkpoint path
-        fs::rename(&tmp_path, &self.path).map_err(|e| {
+        // Temp file + fsync + rename + directory fsync, so a power loss
+        // leaves either the old checkpoint or the new one (defect B2).
+        write_atomic(&self.path, json_data.as_bytes()).map_err(|e| {
             CaptureError::Checkpoint(format!(
-                "Failed to atomically rename checkpoint file: {}",
-                e
+                "Failed to save checkpoint {}: {e}",
+                self.path.display()
             ))
         })?;
 

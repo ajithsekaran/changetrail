@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use thiserror::Error;
 
 /// Errors produced by the trail storage engine.
@@ -21,6 +23,14 @@ pub enum TrailError {
     /// files, serializing records, size limits exceeded).
     #[error("trail storage error: {0}")]
     Storage(String),
+
+    /// Another writer holds the trail directory's lock (design D8).
+    #[error(
+        "trail directory '{}' is in use by another process \
+         (is another `changetrail capture` running?)",
+        .0.display()
+    )]
+    Locked(PathBuf),
 }
 
 pub type Result<T> = std::result::Result<T, TrailError>;

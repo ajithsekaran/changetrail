@@ -229,7 +229,7 @@ Offset   Size   Field         Encoding
 
 ### 7.2 Writer
 
-- Segments are named `trail_000001.dat`, `trail_000002.dat` and so on. A new segment starts when the next record would push the current one past `max_segment_size_mb` (default 20) and the current one isn't empty.
+- Segments are named `trail_000001.dat`, `trail_000002.dat` and so on. A new segment starts when the next record would push the current one past `max_segment_size_mb` (default 128) and the current one isn't empty.
 - **Sync policy:** `on_commit` (default) fsyncs at each Commit record, `every_record` fsyncs after every record, and `none` leaves flushing to the OS.
 - **Recovery on startup:** scans the newest segment.
   - A torn or corrupt record is truncated away, and appending resumes at the next LSN.
@@ -265,7 +265,7 @@ Settings are resolved in layers: **built-in defaults < TOML file < `CHANGETRAIL_
 |---|---|
 | `[source]` | `host` (127.0.0.1), `port` (3306), `user` (**required**), `password` (empty), `server_id` (**required**, must be non-zero and unique among replicas) |
 | `[capture]` | `checkpoint_file` (checkpoint.json), `heartbeat_interval_secs` (5) |
-| `[trail]` | `dir` (data/trail), `max_segment_size_mb` (20), `sync_policy` (on_commit) |
+| `[trail]` | `dir` (data/trail), `max_segment_size_mb` (128), `sync_policy` (on_commit) |
 | `[log]` | `filter` (info); `RUST_LOG` takes precedence |
 | `[demo_consumer]` | `enabled` (true), `consumer_id` (postgres_target), `poll_interval_ms` (500) |
 

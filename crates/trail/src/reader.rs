@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Result, TrailError};
+use crate::fsutil::write_atomic;
 use crate::record::TrailRecord;
 use crate::writer::TrailWriter;
 
@@ -88,24 +89,14 @@ impl ConsumerCursor {
             TrailError::Storage(format!("Failed to serialize consumer cursor: {}", e))
         })?;
 
-        let tmp_path = path.with_extension("tmp");
-        {
-            let mut file = File::create(&tmp_path).map_err(|e| {
-                TrailError::Storage(format!(
-                    "Failed to create temp cursor file {:?}: {}",
-                    tmp_path, e
-                ))
-            })?;
-            file.write_all(json_data.as_bytes())
-                .map_err(|e| TrailError::Storage(format!("Failed to write cursor data: {}", e)))?;
-            file.flush()
-                .map_err(|e| TrailError::Storage(format!("Failed to flush cursor data: {}", e)))?;
-        }
-
-        fs::rename(&tmp_path, &path).map_err(|e| {
-            TrailError::Storage(format!("Failed to atomically rename cursor file: {}", e))
+        // Temp file + fsync + rename + directory fsync, so a power loss
+        // leaves either the old cursor or the new one (defect B2).
+        write_atomic(&path, json_data.as_bytes()).map_err(|e| {
+            TrailError::Storage(format!(
+                "Failed to save consumer cursor {}: {e}",
+                path.display()
+            ))
         })?;
-
         Ok(())
     }
 }

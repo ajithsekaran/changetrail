@@ -7,15 +7,22 @@
 pub mod codec;
 pub mod crc;
 pub mod error;
+pub mod frame;
+pub mod fsutil;
+pub mod lock;
 pub mod reader;
 pub mod record;
+pub mod segment;
 pub mod writer;
 
-pub use crc::crc32;
+pub use crc::{crc32, crc32c};
 pub use error::{Result, TrailError};
+pub use fsutil::write_atomic;
+pub use lock::TrailLock;
 pub use reader::{ConsumerCursor, TrailReader};
 pub use record::{
     Operation, RecordPayload, RecordType, SourceCoordinates, TrailRecord, HEADER_SIZE,
     MAX_RECORD_SIZE, MIN_RECORD_SIZE, TRAIL_MAGIC, TRAIL_MAGIC_V1,
 };
+pub use segment::{SegmentHeader, TrailId};
 pub use writer::{SyncPolicy, TrailWriter, DEFAULT_MAX_SEGMENT_SIZE};
