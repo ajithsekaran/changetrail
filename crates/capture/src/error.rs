@@ -17,10 +17,6 @@ pub enum CaptureError {
     /// whose TABLE_MAP was never seen). Continuing would lose changes.
     #[error("inconsistent binlog stream: {0}")]
     Inconsistent(String),
-
-    /// Failure loading or persisting the capture checkpoint.
-    #[error("checkpoint error: {0}")]
-    Checkpoint(String),
 }
 
 pub type Result<T> = std::result::Result<T, CaptureError>;

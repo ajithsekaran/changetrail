@@ -21,8 +21,15 @@ user = "root"
 server_id = 999
 
 [capture]
-checkpoint_file = "checkpoint.json"
+# Where a NEW trail starts reading the binlog: "current" (the server's
+# current position) or { file = "binlog.000042", pos = 4 }. An existing
+# trail always resumes from its own last transaction; this must then still
+# say "current" or name the position that trail started from.
+start_position = "current"
 heartbeat_interval_secs = 5
+# While no transactions arrive, record the advancing binlog position in
+# the trail this often, so purging old binlogs can't break a restart.
+position_interval_secs = 10
 
 [trail]
 dir = "data/trail"
@@ -37,7 +44,8 @@ filter = "info"
 
 # Temporary in-process consumer that logs every trail record.
 # Will be replaced by the `apply` command and real sinks.
+# consumer_id: 1-64 ASCII letters, digits, '_' or '-' (it names a file).
 [demo_consumer]
 enabled = true
-consumer_id = "postgres_target"
+consumer_id = "demo"
 poll_interval_ms = 500

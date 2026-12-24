@@ -1,589 +1,737 @@
+//! The trail format v3 writer: whole units only, recovery to the last
+//! complete unit, and the `HEAD` watermark.
+//!
+//! # Units
+//!
+//! Everything is appended as an atomic **unit**: one or more frames whose
+//! last frame carries [`FLAG_END_OF_UNIT`]. A source transaction is one unit
+//! (`Begin, Change…, Commit`); so is a standalone `Position` record, and the
+//! schema preamble at the start of a segment. A unit is encoded into memory,
+//! written with a single `write_all`, fsynced (under
+//! [`SyncPolicy::OnCommit`]), and only then published in `HEAD`.
+//!
+//! # Recovery: what may be cut off
+//!
+//! `HEAD` marks what readers may have seen. On startup the writer scans the
+//! newest segment and:
+//!
+//! - **beyond `HEAD`**, cuts the segment back to the end of the last complete
+//!   unit. That removes torn writes, garbage left by the file system and
+//!   unfinished transactions (defect B3). Nothing is lost: no reader has seen
+//!   those bytes, and capture resumes from the last unit that remains, so the
+//!   source sends them again;
+//! - **inside `HEAD`**, treats any damage as fatal and changes nothing
+//!   (problem P5). Those bytes were durable and may have been consumed;
+//!   repairing them silently could lose or duplicate data downstream.
+//!
+//! # After a failure
+//!
+//! If a write, fsync or `HEAD` update fails, the writer stops accepting
+//! writes (defect B10). After a failed `fsync` the kernel may already have
+//! dropped the dirty pages, so retrying can report success for data that
+//! never reached the disk (PostgreSQL's "fsyncgate", 2018). The only safe
+//! continuation is a restart, which runs recovery.
+
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::codec::Encoder;
 use crate::error::{Result, TrailError};
+use crate::frame::{FrameStart, FLAG_END_OF_UNIT};
 use crate::fsutil::sync_dir;
+use crate::head::{read_head, HeadState, HeadWriter};
 use crate::lock::TrailLock;
-use crate::record::{RecordType, TrailRecord};
+use crate::scan::{FrameScanner, ScanStep};
+use crate::segment::{
+    parse_segment_file_name, segment_file_name, SegmentHeader, TrailId, SEGMENT_HEADER_LEN,
+};
 
-/// Default maximum size for a trail segment before auto-rolling (128 MiB).
+/// Default segment size at which the writer starts a new segment (128 MiB).
 pub const DEFAULT_MAX_SEGMENT_SIZE: u64 = 128 * 1024 * 1024;
 
-/// Prefix for trail segment files.
-pub const SEGMENT_PREFIX: &str = "trail_";
+const HEADER_LEN: u64 = SEGMENT_HEADER_LEN as u64;
 
-/// Extension for trail segment files.
-pub const SEGMENT_EXT: &str = ".dat";
-
-/// Durability sync policy for writing trail records to disk.
+/// When appended units are fsynced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncPolicy {
-    /// Flush and sync OS buffers to physical disk on every transaction COMMIT (recommended).
+    /// fsync every unit before publishing it in `HEAD` (the default).
     OnCommit,
-    /// Rely on the operating system page cache to flush asynchronously (maximum throughput).
+    /// Never fsync; leave flushing to the OS. A process crash loses nothing
+    /// (the data is in the page cache), but a power loss can lose units that
+    /// readers already consumed. For tests and benchmarks only.
     None,
 }
 
-/// Durable, append-only Segment Writer for Change Data Capture trail logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriterOptions {
+    /// Once a segment reaches this size, the next unit goes into a new
+    /// segment. A soft limit: a segment always takes at least one unit, so
+    /// it can exceed this by up to one unit.
+    pub max_segment_size: u64,
+    pub sync_policy: SyncPolicy,
+}
+
+impl Default for WriterOptions {
+    fn default() -> Self {
+        Self {
+            max_segment_size: DEFAULT_MAX_SEGMENT_SIZE,
+            sync_policy: SyncPolicy::OnCommit,
+        }
+    }
+}
+
+/// Where a committed unit landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitInfo {
+    pub segment_id: u64,
+    /// Offset of the unit's first frame in the segment.
+    pub offset: u64,
+    /// Bytes the unit takes on disk.
+    pub len: u64,
+    pub first_lsn: u64,
+    pub last_lsn: u64,
+}
+
+/// What [`TrailWriter::open`] found and repaired.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// The directory held no trail, so a new one was created.
+    pub created: bool,
+    /// Newest segment files removed because their header never reached the
+    /// disk (a crash while starting a new segment).
+    pub removed_segments: Vec<u64>,
+    /// Bytes cut off the end of the newest segment (beyond `HEAD` only).
+    pub truncated_bytes: u64,
+}
+
+struct ActiveSegment {
+    id: u64,
+    file: File,
+    size: u64,
+}
+
+/// Appends units to a trail directory. Only one may exist per directory at a
+/// time (enforced by [`TrailLock`]).
 pub struct TrailWriter {
-    /// Root directory storing trail segment files (e.g. "data/trail")
     dir: PathBuf,
-    /// Maximum allowed byte size per segment file before auto-rolling
-    max_segment_size: u64,
-    /// Active durability sync policy
-    sync_policy: SyncPolicy,
-    /// Current active segment numeric ID (1-indexed: 1 -> trail_000001.dat)
-    current_segment_id: u64,
-    /// Open file handle for the current active segment
-    current_file: File,
-    /// Current byte length of the active segment file
-    current_segment_size: u64,
-    /// Monotonically increasing next Log Sequence Number (LSN)
+    options: WriterOptions,
+    trail_id: TrailId,
+    segment: ActiveSegment,
     next_lsn: u64,
-    /// Exclusive lock on the trail directory, held for the writer's lifetime
-    /// so a second writer can't interleave records into the same segment.
+    head: HeadWriter,
+    /// Reused encode buffer for the unit being built.
+    buf: Vec<u8>,
+    /// Records written at the start of every new segment (design D6).
+    preamble: Vec<(u8, Vec<u8>)>,
+    /// Set after a failed write; see the module docs.
+    poisoned: bool,
+    recovery: RecoveryReport,
+    #[cfg(test)]
+    fail_next_write: bool,
     _lock: TrailLock,
 }
 
 impl TrailWriter {
-    /// Opens or initializes a TrailWriter in the specified directory using the default 128 MiB segment size and OnCommit sync.
-    pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
-        Self::open_with_options(dir, DEFAULT_MAX_SEGMENT_SIZE, SyncPolicy::OnCommit)
-    }
-
-    /// Opens or initializes a TrailWriter with custom segment size and sync policy.
-    pub fn open_with_options(
-        dir: impl Into<PathBuf>,
-        max_segment_size: u64,
-        sync_policy: SyncPolicy,
-    ) -> Result<Self> {
+    /// Opens the trail in `dir`, creating it if the directory holds none,
+    /// and runs recovery (see the module docs).
+    pub fn open(dir: impl Into<PathBuf>, options: WriterOptions) -> Result<Self> {
         let dir = dir.into();
+        if options.max_segment_size == 0 {
+            return Err(TrailError::Storage(
+                "max_segment_size must be at least 1 byte".into(),
+            ));
+        }
         fs::create_dir_all(&dir).map_err(|e| {
-            TrailError::Storage(format!("Failed to create trail directory {:?}: {}", dir, e))
+            TrailError::Storage(format!(
+                "cannot create trail directory {}: {e}",
+                dir.display()
+            ))
         })?;
-
-        // Before touching any segment: refuse to run alongside another writer.
         let lock = TrailLock::acquire(&dir)?;
+        reject_cdc2(&dir)?;
 
-        // 1. Discover existing segments in the directory
-        let mut segment_ids = Self::list_segment_ids(&dir)?;
-        segment_ids.sort_unstable();
+        let head = read_head(&dir)?;
+        let mut ids = list_segments(&dir)?;
+        let mut report = RecoveryReport::default();
 
-        let (current_segment_id, current_file, current_segment_size, next_lsn) =
-            if segment_ids.is_empty() {
-                // First startup: initialize segment #1
-                let segment_id = 1u64;
-                let path = Self::segment_path(&dir, segment_id);
-                let file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&path)
-                    .map_err(|e| {
-                        TrailError::Storage(format!(
-                            "Failed to create initial trail segment {:?}: {}",
-                            path, e
-                        ))
+        if ids.is_empty() {
+            if let Some(h) = head {
+                return Err(TrailError::Corrupt(format!(
+                    "{}: HEAD describes segment {} of trail {}, but there are no segment files",
+                    dir.display(),
+                    h.segment_id,
+                    h.trail_id
+                )));
+            }
+            return Self::create(dir, options, lock, report);
+        }
+        for pair in ids.windows(2) {
+            if pair[1] != pair[0] + 1 {
+                return Err(TrailError::Corrupt(format!(
+                    "{}: segment {} is missing (found {} and {})",
+                    dir.display(),
+                    pair[0] + 1,
+                    pair[0],
+                    pair[1]
+                )));
+            }
+        }
+        if let Some(h) = head {
+            if h.segment_id < ids[0] || h.segment_id > ids[ids.len() - 1] {
+                return Err(TrailError::Corrupt(format!(
+                    "{}: HEAD points to segment {}, which doesn't exist",
+                    dir.display(),
+                    h.segment_id
+                )));
+            }
+        }
+
+        // A crash while starting a new segment can leave a file whose
+        // header never reached the disk. If HEAD never pointed into it, no
+        // reader has seen it and it holds no unit: remove it.
+        loop {
+            let last_id = ids[ids.len() - 1];
+            let path = segment_path(&dir, last_id);
+            let observed = head.is_some_and(|h| h.segment_id >= last_id);
+            match read_segment_header(&path) {
+                Ok(_) => break,
+                Err(TrailError::Corrupt(why)) if !observed => {
+                    tracing::warn!(
+                        "removing {}: its header was never completely written ({why})",
+                        path.display()
+                    );
+                    fs::remove_file(&path).map_err(|e| {
+                        TrailError::Storage(format!("cannot remove {}: {e}", path.display()))
                     })?;
-                Self::sync_new_entry(&dir)?;
-                (segment_id, file, 0u64, 1u64)
-            } else {
-                // Warm restart: inspect the latest segment and perform crash-recovery validation
-                let latest_id = *segment_ids.last().unwrap();
-                let path = Self::segment_path(&dir, latest_id);
-                let (file, valid_size, highest_lsn) = Self::recover_segment(&path)?;
-                (latest_id, file, valid_size, highest_lsn + 1)
-            };
+                    sync_dir(&dir).map_err(|e| sync_dir_error(&dir, e))?;
+                    report.removed_segments.push(last_id);
+                    ids.pop();
+                    if ids.is_empty() {
+                        return Self::create(dir, options, lock, report);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        let headers = ids
+            .iter()
+            .map(|&id| read_segment_header(&segment_path(&dir, id)))
+            .collect::<Result<Vec<_>>>()?;
+        let trail_id = headers[0].trail_id;
+        for (pos, (&id, h)) in ids.iter().zip(&headers).enumerate() {
+            let path = segment_path(&dir, id);
+            if h.segment_id != id {
+                return Err(TrailError::Corrupt(format!(
+                    "{}: header says segment {}",
+                    path.display(),
+                    h.segment_id
+                )));
+            }
+            if h.trail_id != trail_id {
+                return Err(TrailError::Corrupt(format!(
+                    "{}: belongs to another trail ({}, expected {trail_id})",
+                    path.display(),
+                    h.trail_id
+                )));
+            }
+            if pos > 0 && h.first_lsn < headers[pos - 1].first_lsn {
+                return Err(TrailError::Corrupt(format!(
+                    "{}: first LSN {} is lower than the previous segment's {}",
+                    path.display(),
+                    h.first_lsn,
+                    headers[pos - 1].first_lsn
+                )));
+            }
+        }
+        if let Some(h) = head {
+            if h.trail_id != trail_id {
+                return Err(TrailError::Corrupt(format!(
+                    "{}: HEAD belongs to trail {}, the segments to {trail_id}",
+                    dir.display(),
+                    h.trail_id
+                )));
+            }
+        }
+
+        let last = headers[headers.len() - 1];
+        let (file, end, next_lsn, truncated) = recover_last_segment(&dir, &last, head)?;
+        report.truncated_bytes = truncated;
+
+        let mut head_writer = HeadWriter::open(&dir, head.map_or(0, |h| h.seq))?;
+        head_writer
+            .publish(trail_id, last.segment_id, end, next_lsn - 1)
+            .map_err(|e| TrailError::Storage(format!("cannot update HEAD: {e}")))?;
 
         Ok(Self {
             dir,
-            max_segment_size,
-            sync_policy,
-            current_segment_id,
-            current_file,
-            current_segment_size,
+            options,
+            trail_id,
+            segment: ActiveSegment {
+                id: last.segment_id,
+                file,
+                size: end,
+            },
             next_lsn,
+            head: head_writer,
+            buf: Vec::new(),
+            preamble: Vec::new(),
+            poisoned: false,
+            recovery: report,
+            #[cfg(test)]
+            fail_next_write: false,
             _lock: lock,
         })
     }
 
-    /// Makes a newly created segment file's directory entry durable. Without
-    /// this, a power loss could lose the whole file, including transactions
-    /// that were fsynced into it (defect B9).
-    fn sync_new_entry(dir: &Path) -> Result<()> {
-        sync_dir(dir).map_err(|e| {
-            TrailError::Storage(format!(
-                "Failed to sync trail directory {}: {e}",
-                dir.display()
-            ))
+    /// Starts a brand-new trail: segment 1 holding only its header.
+    fn create(
+        dir: PathBuf,
+        options: WriterOptions,
+        lock: TrailLock,
+        mut report: RecoveryReport,
+    ) -> Result<Self> {
+        let trail_id = TrailId::random();
+        let header = SegmentHeader {
+            trail_id,
+            segment_id: 1,
+            first_lsn: 1,
+            created_at_ms: now_ms(),
+        };
+        let file = create_segment(&dir, &header)?;
+        let mut head = HeadWriter::open(&dir, 0)?;
+        head.publish(trail_id, 1, HEADER_LEN, 0)
+            .map_err(|e| TrailError::Storage(format!("cannot write HEAD: {e}")))?;
+        tracing::info!("created trail {trail_id} in {}", dir.display());
+        report.created = true;
+        Ok(Self {
+            dir,
+            options,
+            trail_id,
+            segment: ActiveSegment {
+                id: 1,
+                file,
+                size: HEADER_LEN,
+            },
+            next_lsn: 1,
+            head,
+            buf: Vec::new(),
+            preamble: Vec::new(),
+            poisoned: false,
+            recovery: report,
+            #[cfg(test)]
+            fail_next_write: false,
+            _lock: lock,
         })
     }
 
-    /// Appends a TrailRecord to the active segment file, automatically assigning the next LSN,
-    /// rolling to a new segment if necessary, and enforcing the sync policy.
-    ///
-    /// Returns `(segment_id, byte_offset)` pointing to where the record was written.
-    pub fn append(&mut self, record: &mut TrailRecord) -> Result<(u64, u64)> {
-        // Encode with the next LSN, but only use it up once encoding has
-        // succeeded: a rejected record (e.g. too large) must not leave a gap
-        // in the LSN sequence (defect B8).
-        record.lsn = self.next_lsn;
-        let encoded = record.encode()?;
-        self.next_lsn += 1;
-        let encoded_len = encoded.len() as u64;
+    /// Starts building a unit. Nothing reaches the file until
+    /// [`UnitBuilder::commit`]; dropping the builder discards the unit.
+    pub fn begin_unit(&mut self) -> Result<UnitBuilder<'_>> {
+        self.check_usable()?;
+        self.buf.clear();
+        Ok(UnitBuilder {
+            writer: self,
+            frames: 0,
+        })
+    }
 
-        // Auto-roll to next segment if writing this record would exceed max_segment_size
-        // (unless the active segment is empty, in which case we must write even if record > max_segment_size)
-        if self.current_segment_size > 0
-            && (self.current_segment_size + encoded_len > self.max_segment_size)
-        {
-            self.roll_segment()?;
-        }
-
-        let segment_id = self.current_segment_id;
-        let offset = self.current_segment_size;
-
-        // Append to the active segment file
-        self.current_file.write_all(&encoded).map_err(|e| {
-            TrailError::Storage(format!(
-                "Failed to write record to trail segment {}: {}",
-                segment_id, e
-            ))
-        })?;
-
-        self.current_segment_size += encoded_len;
-
-        // Apply Durability Sync Policy
-        let should_sync = match self.sync_policy {
-            SyncPolicy::OnCommit => record.record_type == RecordType::Commit,
-            SyncPolicy::None => false,
+    /// Appends a unit of already-encoded bodies; the last one closes it.
+    pub fn append_unit(&mut self, records: &[(u8, &[u8])]) -> Result<UnitInfo> {
+        let Some((last, rest)) = records.split_last() else {
+            return Err(TrailError::Storage(
+                "a unit needs at least one record".into(),
+            ));
         };
-
-        if should_sync {
-            self.flush_to_disk()?;
+        let mut unit = self.begin_unit()?;
+        for &(record_type, body) in rest {
+            unit.record(record_type, |e| e.raw(body))?;
         }
-
-        Ok((segment_id, offset))
+        unit.commit(last.0, |e| e.raw(last.1))
     }
 
-    /// Closes the current segment and opens the next sequential segment (e.g. trail_000001 -> trail_000002).
+    /// Sets the records written as a unit at the start of every new segment
+    /// (the schema preamble, design D6). Takes effect at the next roll.
+    pub fn set_preamble(&mut self, records: Vec<(u8, Vec<u8>)>) {
+        self.preamble = records;
+    }
+
+    /// Closes the current segment and starts the next one (normally done
+    /// automatically when a segment reaches `max_segment_size`).
     pub fn roll_segment(&mut self) -> Result<()> {
-        // Ensure all bytes in current segment are flushed to disk
-        self.flush_to_disk()?;
-
-        let next_id = self.current_segment_id + 1;
-        let next_path = Self::segment_path(&self.dir, next_id);
-
-        let next_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&next_path)
-            .map_err(|e| {
-                TrailError::Storage(format!(
-                    "Failed to create new rolled trail segment {:?}: {}",
-                    next_path, e
-                ))
-            })?;
-        Self::sync_new_entry(&self.dir)?;
-
-        tracing::info!(
-            "🔄 Rolled trail segment: {} -> {} (final size: {} bytes)",
-            self.current_segment_id,
-            next_id,
-            self.current_segment_size
-        );
-
-        self.current_segment_id = next_id;
-        self.current_file = next_file;
-        self.current_segment_size = 0;
-
-        Ok(())
+        self.check_usable()?;
+        let result = self.roll_inner();
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
     }
 
-    /// Flushes user-space buffers and syncs physical disk pages for the active segment file.
-    pub fn flush_to_disk(&mut self) -> Result<()> {
-        self.current_file
-            .flush()
-            .map_err(|e| TrailError::Storage(format!("Failed to flush trail buffer: {}", e)))?;
-        self.current_file.sync_data().map_err(|e| {
-            TrailError::Storage(format!("Failed to sync trail file to disk: {}", e))
-        })?;
-        Ok(())
+    pub fn trail_id(&self) -> TrailId {
+        self.trail_id
     }
 
-    /// Returns the active segment ID.
-    pub fn current_segment_id(&self) -> u64 {
-        self.current_segment_id
-    }
-
-    /// Returns the current active segment file length in bytes.
-    pub fn current_segment_size(&self) -> u64 {
-        self.current_segment_size
-    }
-
-    /// Returns the next LSN to be assigned.
     pub fn next_lsn(&self) -> u64 {
         self.next_lsn
     }
 
-    /// Constructs the standard path for a segment file: `data/trail/trail_000001.dat`.
-    pub fn segment_path(dir: &Path, segment_id: u64) -> PathBuf {
-        dir.join(format!(
-            "{}{:06}{}",
-            SEGMENT_PREFIX, segment_id, SEGMENT_EXT
-        ))
+    pub fn current_segment_id(&self) -> u64 {
+        self.segment.id
     }
 
-    /// Scans a directory and returns all existing segment IDs.
-    pub fn list_segment_ids(dir: &Path) -> Result<Vec<u64>> {
-        let mut ids = Vec::new();
-        if !dir.exists() {
-            return Ok(ids);
+    pub fn current_segment_size(&self) -> u64 {
+        self.segment.size
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// What recovery found when this writer was opened.
+    pub fn recovery(&self) -> &RecoveryReport {
+        &self.recovery
+    }
+
+    fn check_usable(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(TrailError::Storage(
+                "the trail writer stopped after an earlier write failure; \
+                 restart the process so recovery can repair the trail"
+                    .into(),
+            ));
         }
+        Ok(())
+    }
 
-        let entries = fs::read_dir(dir).map_err(|e| {
-            TrailError::Storage(format!("Failed to read trail directory {:?}: {}", dir, e))
-        })?;
+    /// Writes the unit in `buf` (`frames` frames), then rolls if the segment
+    /// is full.
+    fn write_unit(&mut self, frames: u64) -> Result<UnitInfo> {
+        let info = self.write_buffered(frames)?;
+        if self.segment.size >= self.options.max_segment_size {
+            self.roll_segment()?;
+        }
+        Ok(info)
+    }
 
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with(SEGMENT_PREFIX) && name.ends_with(SEGMENT_EXT) {
-                    let num_part = &name[SEGMENT_PREFIX.len()..name.len() - SEGMENT_EXT.len()];
-                    if let Ok(id) = num_part.parse::<u64>() {
-                        ids.push(id);
+    /// Writes `buf`, fsyncs it per policy and publishes it in `HEAD`. Any
+    /// failure poisons the writer.
+    fn write_buffered(&mut self, frames: u64) -> Result<UnitInfo> {
+        self.check_usable()?;
+        let offset = self.segment.size;
+        let len = self.buf.len() as u64;
+        let written = (|| -> io::Result<()> {
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_next_write) {
+                return Err(io::Error::other("injected write failure"));
+            }
+            self.segment.file.write_all(&self.buf)?;
+            if self.options.sync_policy == SyncPolicy::OnCommit {
+                self.segment.file.sync_data()?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = written {
+            self.poisoned = true;
+            return Err(TrailError::Storage(format!(
+                "writing segment {}: {e}; the writer has stopped, restart to recover",
+                self.segment.id
+            )));
+        }
+        self.segment.size += len;
+        let first_lsn = self.next_lsn;
+        self.next_lsn += frames;
+        let last_lsn = self.next_lsn - 1;
+        if let Err(e) =
+            self.head
+                .publish(self.trail_id, self.segment.id, self.segment.size, last_lsn)
+        {
+            self.poisoned = true;
+            return Err(TrailError::Storage(format!(
+                "updating HEAD: {e}; the writer has stopped, restart to recover"
+            )));
+        }
+        Ok(UnitInfo {
+            segment_id: self.segment.id,
+            offset,
+            len,
+            first_lsn,
+            last_lsn,
+        })
+    }
+
+    fn roll_inner(&mut self) -> Result<()> {
+        let header = SegmentHeader {
+            trail_id: self.trail_id,
+            segment_id: self.segment.id + 1,
+            first_lsn: self.next_lsn,
+            created_at_ms: now_ms(),
+        };
+        let file = create_segment(&self.dir, &header)?;
+        tracing::info!(
+            "trail segment {} closed at {} bytes; started segment {}",
+            self.segment.id,
+            self.segment.size,
+            header.segment_id
+        );
+        self.segment = ActiveSegment {
+            id: header.segment_id,
+            file,
+            size: HEADER_LEN,
+        };
+
+        if self.preamble.is_empty() {
+            // Tell readers the previous segment is complete.
+            self.head
+                .publish(
+                    self.trail_id,
+                    self.segment.id,
+                    HEADER_LEN,
+                    self.next_lsn - 1,
+                )
+                .map_err(|e| TrailError::Storage(format!("updating HEAD: {e}")))?;
+            return Ok(());
+        }
+        self.buf.clear();
+        let count = self.preamble.len();
+        for (i, (record_type, body)) in self.preamble.iter().enumerate() {
+            let flags = if i + 1 == count { FLAG_END_OF_UNIT } else { 0 };
+            let frame = FrameStart::begin(&mut self.buf);
+            self.buf.extend_from_slice(body);
+            frame.finish(&mut self.buf, *record_type, flags, self.next_lsn + i as u64)?;
+        }
+        self.write_buffered(count as u64).map(|_| ())
+    }
+}
+
+/// Builds one unit in the writer's buffer. Obtained from
+/// [`TrailWriter::begin_unit`].
+pub struct UnitBuilder<'w> {
+    writer: &'w mut TrailWriter,
+    frames: u64,
+}
+
+impl UnitBuilder<'_> {
+    /// Adds a record whose body `encode` writes; returns the LSN it will
+    /// have once the unit is committed.
+    pub fn record(
+        &mut self,
+        record_type: u8,
+        encode: impl FnOnce(&mut Encoder<'_>),
+    ) -> Result<u64> {
+        self.push(record_type, 0, encode)
+    }
+
+    /// Adds the closing record and writes the whole unit.
+    pub fn commit(
+        mut self,
+        record_type: u8,
+        encode: impl FnOnce(&mut Encoder<'_>),
+    ) -> Result<UnitInfo> {
+        self.push(record_type, FLAG_END_OF_UNIT, encode)?;
+        self.writer.write_unit(self.frames)
+    }
+
+    fn push(
+        &mut self,
+        record_type: u8,
+        flags: u8,
+        encode: impl FnOnce(&mut Encoder<'_>),
+    ) -> Result<u64> {
+        let lsn = self.writer.next_lsn + self.frames;
+        let buf = &mut self.writer.buf;
+        let frame = FrameStart::begin(buf);
+        encode(&mut Encoder::new(buf));
+        frame.finish(buf, record_type, flags, lsn)?;
+        self.frames += 1;
+        Ok(lsn)
+    }
+}
+
+/// Scans the newest segment and cuts off whatever follows the last complete
+/// unit, provided it lies beyond `HEAD`. Returns the open file (positioned at
+/// its end), the end offset, the next LSN and the number of bytes removed.
+fn recover_last_segment(
+    dir: &Path,
+    header: &SegmentHeader,
+    head: Option<HeadState>,
+) -> Result<(File, u64, u64, u64)> {
+    let path = segment_path(dir, header.segment_id);
+    let fail = |offset: u64, what: String| {
+        TrailError::Corrupt(format!(
+            "segment {} ({}) at offset {offset}: {what}",
+            header.segment_id,
+            path.display()
+        ))
+    };
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| TrailError::Storage(format!("cannot open {}: {e}", path.display())))?;
+
+    // Bytes of this segment that readers may have seen.
+    let observed_end = match head {
+        Some(h) if h.segment_id == header.segment_id => h.end_offset,
+        _ => HEADER_LEN,
+    };
+
+    let mut expected_lsn = header.first_lsn;
+    let mut unit_end = HEADER_LEN;
+    let mut next_lsn = header.first_lsn; // LSN after the last complete unit
+    let mut head_on_boundary = observed_end == HEADER_LEN;
+    let mut scanner = FrameScanner::new(&mut file, HEADER_LEN)?;
+    let stop = loop {
+        match scanner.next_step()? {
+            ScanStep::Frame(f) => {
+                if f.header.lsn != expected_lsn {
+                    // A valid checksum with the wrong LSN is a writer bug,
+                    // not a torn write: never repair it.
+                    return Err(fail(
+                        f.offset,
+                        format!("LSN {} where {expected_lsn} was expected", f.header.lsn),
+                    ));
+                }
+                expected_lsn += 1;
+                if f.header.ends_unit() {
+                    unit_end = f.end();
+                    next_lsn = f.header.lsn + 1;
+                    if unit_end == observed_end {
+                        head_on_boundary = true;
                     }
                 }
             }
-        }
-
-        Ok(ids)
-    }
-
-    /// Crash recovery validator:
-    /// Scans an existing segment file from byte 0, validating each record with CRC32.
-    /// If an incomplete record, torn write, or corrupted byte is found at EOF:
-    /// Truncates the file back to the last known valid record boundary and seeks to the end.
-    ///
-    /// Returns: `(open_file_handle, valid_size_in_bytes, highest_lsn_found)`
-    fn recover_segment(path: &Path) -> Result<(File, u64, u64)> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| {
-                TrailError::Storage(format!(
-                    "Failed to open segment {:?} for recovery: {}",
-                    path, e
-                ))
-            })?;
-
-        let file_len = file
-            .metadata()
-            .map_err(|e| {
-                TrailError::Storage(format!("Failed to get metadata for {:?}: {}", path, e))
-            })?
-            .len();
-
-        let mut data = Vec::new();
-        file.read_to_end(&mut data).map_err(|e| {
-            TrailError::Storage(format!(
-                "Failed to read segment {:?} for recovery: {}",
-                path, e
-            ))
-        })?;
-
-        let mut offset = 0usize;
-        let mut last_valid_offset = 0usize;
-        let mut highest_lsn = 0u64;
-
-        while offset < data.len() {
-            let slice = &data[offset..];
-            match TrailRecord::decode(slice) {
-                Ok(Some((record, consumed))) => {
-                    highest_lsn = highest_lsn.max(record.lsn);
-                    offset += consumed;
-                    last_valid_offset = offset;
-                }
-                Ok(None) => {
-                    // Incomplete / torn write at EOF
-                    tracing::warn!(
-                        "Incomplete record detected at offset {} in segment {:?}. Truncating {} trailing bytes.",
-                        offset, path, data.len() - offset
-                    );
-                    break;
-                }
-                Err(TrailError::Incompatible(msg)) => {
-                    // Intact data in a format this build cannot read. Truncating
-                    // it would delete committed changes, so refuse to start.
-                    return Err(TrailError::Incompatible(format!(
-                        "segment {path:?} at offset {offset}: {msg}"
-                    )));
-                }
-                Err(e) => {
-                    // Corrupted record / CRC mismatch
-                    tracing::warn!(
-                        "Corrupted record detected at offset {} in segment {:?} ({}). Truncating {} corrupt bytes.",
-                        offset, path, e, data.len() - offset
-                    );
-                    break;
-                }
+            ScanStep::End => break None,
+            ScanStep::Incomplete { offset } => {
+                break Some((offset, "the frame here is incomplete".to_string()))
             }
+            ScanStep::Corrupt { offset, error } => break Some((offset, error.to_string())),
         }
+    };
 
-        // If corrupted or partial trailing bytes were detected, truncate the file atomically
-        if (last_valid_offset as u64) < file_len {
-            file.set_len(last_valid_offset as u64).map_err(|e| {
-                TrailError::Storage(format!(
-                    "Failed to truncate corrupt tail of {:?}: {}",
-                    path, e
-                ))
-            })?;
-            file.sync_all().map_err(|e| {
-                TrailError::Storage(format!(
-                    "Failed to sync truncated segment {:?}: {}",
-                    path, e
-                ))
-            })?;
-            tracing::info!(
-                "Successfully self-healed segment {:?}: truncated from {} -> {} bytes.",
-                path,
-                file_len,
-                last_valid_offset
-            );
+    if let Some((offset, why)) = &stop {
+        if *offset < observed_end {
+            return Err(fail(
+                *offset,
+                format!(
+                    "{why}. This is inside the durable region that readers may have \
+                     consumed (HEAD ends at {observed_end}), so it is not repaired \
+                     automatically"
+                ),
+            ));
         }
-
-        // Seek file cursor to the end of valid data so future appends continue cleanly
-        file.seek(SeekFrom::Start(last_valid_offset as u64))
-            .map_err(|e| {
-                TrailError::Storage(format!(
-                    "Failed to seek to end of segment {:?}: {}",
-                    path, e
-                ))
-            })?;
-
-        Ok((file, last_valid_offset as u64, highest_lsn))
     }
+    if unit_end < observed_end || !head_on_boundary {
+        return Err(fail(
+            unit_end,
+            format!(
+                "HEAD says {observed_end} bytes were durable, but complete units end at \
+                 {unit_end}; data that was fsynced is missing or damaged"
+            ),
+        ));
+    }
+
+    let file_len = file
+        .metadata()
+        .map_err(|e| TrailError::Storage(format!("cannot stat {}: {e}", path.display())))?
+        .len();
+    let truncated = file_len - unit_end;
+    if truncated > 0 {
+        let reason = stop.map_or_else(
+            || "an unfinished unit".to_string(),
+            |(offset, why)| format!("{why} (offset {offset})"),
+        );
+        tracing::warn!(
+            "recovery: cutting {truncated} bytes after offset {unit_end} from {} ({reason}); \
+             they were never published, and capture will fetch them again",
+            path.display()
+        );
+        file.set_len(unit_end)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| TrailError::Storage(format!("cannot truncate {}: {e}", path.display())))?;
+    }
+    file.seek(SeekFrom::Start(unit_end))
+        .map_err(|e| TrailError::Storage(format!("cannot seek {}: {e}", path.display())))?;
+    Ok((file, unit_end, next_lsn, truncated))
+}
+
+/// Refuses a directory that still holds a CDC2 trail.
+fn reject_cdc2(dir: &Path) -> Result<()> {
+    for entry in read_dir(dir)? {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("trail_") && name.ends_with(".dat") {
+            return Err(TrailError::Incompatible(format!(
+                "{} holds a trail in the old CDC2 format ({name}). It can't be read by this \
+                 version; move the directory aside and capture again",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Ids of the v3 segment files in `dir`, sorted.
+pub(crate) fn list_segments(dir: &Path) -> Result<Vec<u64>> {
+    let mut ids: Vec<u64> = read_dir(dir)?
+        .into_iter()
+        .filter_map(|e| parse_segment_file_name(&e.file_name().to_string_lossy()))
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+fn read_dir(dir: &Path) -> Result<Vec<fs::DirEntry>> {
+    fs::read_dir(dir)
+        .and_then(|it| it.collect::<io::Result<Vec<_>>>())
+        .map_err(|e| TrailError::Storage(format!("cannot list {}: {e}", dir.display())))
+}
+
+pub(crate) fn segment_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(segment_file_name(id))
+}
+
+pub(crate) fn read_segment_header(path: &Path) -> Result<SegmentHeader> {
+    let file = File::open(path)
+        .map_err(|e| TrailError::Storage(format!("cannot open {}: {e}", path.display())))?;
+    let mut bytes = Vec::with_capacity(SEGMENT_HEADER_LEN);
+    file.take(HEADER_LEN)
+        .read_to_end(&mut bytes)
+        .map_err(|e| TrailError::Storage(format!("cannot read {}: {e}", path.display())))?;
+    SegmentHeader::decode(&bytes).map_err(|e| match e {
+        TrailError::Corrupt(m) => TrailError::Corrupt(format!("{}: {m}", path.display())),
+        TrailError::Incompatible(m) => TrailError::Incompatible(format!("{}: {m}", path.display())),
+        other => other,
+    })
+}
+
+/// Creates a segment file holding just its header, durably: the header is
+/// fsynced, then the directory, so the new file can't vanish (defect B9).
+fn create_segment(dir: &Path, header: &SegmentHeader) -> Result<File> {
+    let path = segment_path(dir, header.segment_id);
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| TrailError::Storage(format!("cannot create {}: {e}", path.display())))?;
+    file.write_all(&header.encode())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| TrailError::Storage(format!("cannot write {}: {e}", path.display())))?;
+    sync_dir(dir).map_err(|e| sync_dir_error(dir, e))?;
+    Ok(file)
+}
+
+fn sync_dir_error(dir: &Path, e: io::Error) -> TrailError {
+    TrailError::Storage(format!("cannot sync directory {}: {e}", dir.display()))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::record::{Operation, SourceCoordinates};
-    use std::collections::HashMap;
-
-    fn test_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("trail_test_{}_{}", name, std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        dir
-    }
-
-    fn sample_source() -> SourceCoordinates {
-        SourceCoordinates {
-            server_id: 1,
-            binlog_file: "binlog.000006".to_string(),
-            binlog_pos: 1540,
-            xid: Some(42),
-        }
-    }
-
-    #[test]
-    fn test_trail_writer_basic_append() {
-        let dir = test_dir("basic_append");
-        let mut writer = TrailWriter::open(&dir).unwrap();
-
-        assert_eq!(writer.current_segment_id(), 1);
-        assert_eq!(writer.next_lsn(), 1);
-
-        let mut rec1 = TrailRecord::new_begin(0, 1729000000000, 42, sample_source());
-        let (seg_id, offset) = writer.append(&mut rec1).unwrap();
-        assert_eq!(seg_id, 1);
-        assert_eq!(offset, 0);
-        assert_eq!(rec1.lsn, 1);
-        assert_eq!(writer.next_lsn(), 2);
-
-        let mut rec2 = TrailRecord::new_commit(0, 1729000000001, 42, sample_source());
-        let (seg_id, offset2) = writer.append(&mut rec2).unwrap();
-        assert_eq!(seg_id, 1);
-        assert!(offset2 > offset);
-        assert_eq!(rec2.lsn, 2);
-        assert_eq!(writer.next_lsn(), 3);
-
-        // Verify segment file exists on disk
-        let segment_path = TrailWriter::segment_path(&dir, 1);
-        assert!(segment_path.exists());
-        assert_eq!(
-            fs::metadata(&segment_path).unwrap().len(),
-            writer.current_segment_size()
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_trail_writer_auto_roll() {
-        let dir = test_dir("auto_roll");
-        // Set small segment size threshold (250 bytes) so it rolls after 1-2 records
-        let mut writer = TrailWriter::open_with_options(&dir, 250, SyncPolicy::None).unwrap();
-
-        assert_eq!(writer.current_segment_id(), 1);
-
-        for i in 1..=5 {
-            let mut rec = TrailRecord::new_commit(0, 1729000000000 + i, 100 + i, sample_source());
-            writer.append(&mut rec).unwrap();
-        }
-
-        // Must have rolled beyond segment 1
-        assert!(writer.current_segment_id() > 1);
-
-        // Verify multiple segment files exist
-        let ids = TrailWriter::list_segment_ids(&dir).unwrap();
-        assert!(ids.len() > 1);
-        assert!(ids.contains(&1));
-        assert!(ids.contains(&2));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_trail_writer_crash_recovery_and_truncation() {
-        let dir = test_dir("crash_recovery");
-
-        // 1. Write 2 valid records
-        {
-            let mut writer = TrailWriter::open(&dir).unwrap();
-            let mut rec1 = TrailRecord::new_begin(0, 1729000000000, 42, sample_source());
-            writer.append(&mut rec1).unwrap();
-
-            let mut rec2 = TrailRecord::new_commit(0, 1729000000001, 42, sample_source());
-            writer.append(&mut rec2).unwrap();
-            writer.flush_to_disk().unwrap();
-        }
-
-        let segment_path = TrailWriter::segment_path(&dir, 1);
-        let valid_len = fs::metadata(&segment_path).unwrap().len();
-
-        // 2. Simulate a crash / torn write by appending corrupted garbage bytes
-        {
-            let mut file = OpenOptions::new().append(true).open(&segment_path).unwrap();
-            file.write_all(b"CORRUPTED_PARTIAL_BYTES").unwrap();
-            file.flush().unwrap();
-        }
-
-        let corrupt_len = fs::metadata(&segment_path).unwrap().len();
-        assert!(corrupt_len > valid_len);
-
-        // 3. Re-open writer: should self-heal and truncate back to valid_len
-        {
-            let mut writer = TrailWriter::open(&dir).unwrap();
-            assert_eq!(writer.current_segment_id(), 1);
-            assert_eq!(writer.current_segment_size(), valid_len);
-            assert_eq!(writer.next_lsn(), 3); // next LSN is 3 because 1 and 2 were valid
-
-            // File on disk must have been truncated back to valid_len
-            let healed_len = fs::metadata(&segment_path).unwrap().len();
-            assert_eq!(healed_len, valid_len);
-
-            // 4. Append a 3rd record: must succeed cleanly without corrupted offset gaps
-            let mut rec3 = TrailRecord::new_change(
-                0,
-                1729000000002,
-                Operation::Insert,
-                "db".to_string(),
-                "tbl".to_string(),
-                sample_source(),
-                None,
-                Some(HashMap::new()),
-            );
-            let (seg_id, offset) = writer.append(&mut rec3).unwrap();
-            assert_eq!(seg_id, 1);
-            assert_eq!(offset, valid_len);
-            assert_eq!(rec3.lsn, 3);
-        }
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A segment from an older format version is intact data, not a torn
-    /// write. Opening must fail and leave every byte in place; the old
-    /// recovery logic would have "self-healed" it by truncating to zero.
-    #[test]
-    fn test_trail_writer_refuses_to_truncate_old_format() {
-        let dir = test_dir("old_format");
-        fs::create_dir_all(&dir).unwrap();
-
-        let mut v1 = TrailRecord::new_begin(1, 0, 42, sample_source())
-            .encode()
-            .unwrap();
-        v1[0..4].copy_from_slice(&crate::record::TRAIL_MAGIC_V1);
-        let body_len = v1.len() - 4;
-        let crc = crate::crc::crc32(&v1[..body_len]);
-        v1[body_len..].copy_from_slice(&crc.to_le_bytes());
-
-        let segment_path = TrailWriter::segment_path(&dir, 1);
-        fs::write(&segment_path, &v1).unwrap();
-
-        let err = TrailWriter::open(&dir).err().expect("open must fail");
-        assert!(matches!(err, TrailError::Incompatible(_)), "{err}");
-        assert_eq!(fs::read(&segment_path).unwrap(), v1, "segment was modified");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn second_writer_on_the_same_directory_is_refused() {
-        let dir = test_dir("locked");
-        let first = TrailWriter::open(&dir).unwrap();
-        let err = TrailWriter::open(&dir)
-            .err()
-            .expect("second writer must fail");
-        assert!(matches!(err, TrailError::Locked(_)), "{err}");
-
-        // The lock goes away with the writer, so a restart works.
-        drop(first);
-        TrailWriter::open(&dir).unwrap();
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rejected_record_does_not_use_up_an_lsn() {
-        let dir = test_dir("lsn_gap");
-        let mut writer = TrailWriter::open(&dir).unwrap();
-
-        let mut ok = TrailRecord::new_begin(0, 0, 1, sample_source());
-        writer.append(&mut ok).unwrap();
-        assert_eq!(ok.lsn, 1);
-
-        // A value whose JSON encoding exceeds the 64 MiB CDC2 record limit.
-        let mut row = HashMap::new();
-        row.insert(
-            "big".to_string(),
-            changetrail_core::RowValue::Text("x".repeat(65 * 1024 * 1024)),
-        );
-        let mut too_big = TrailRecord::new_change(
-            0,
-            0,
-            Operation::Insert,
-            "db".into(),
-            "t".into(),
-            sample_source(),
-            None,
-            Some(row),
-        );
-        assert!(writer.append(&mut too_big).is_err());
-        assert_eq!(
-            writer.next_lsn(),
-            2,
-            "the failed record must not consume LSN 2"
-        );
-
-        let mut next = TrailRecord::new_commit(0, 0, 1, sample_source());
-        writer.append(&mut next).unwrap();
-        assert_eq!(next.lsn, 2);
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

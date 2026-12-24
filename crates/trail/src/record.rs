@@ -1,451 +1,613 @@
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+//! Record bodies of trail format v3 (spec §4.3): what each record means.
+//!
+//! The writer and reader move opaque `(record type, body)` pairs; this
+//! module gives them meaning. [`RecordBody`] is the typed form, with
+//! [`encode`](RecordBody::encode) and [`decode`](RecordBody::decode) laid
+//! out exactly as the spec says. Like the value codec, the bytes follow the
+//! spec, not the Rust types, and byte-exact tests pin them down.
+//!
+//! Decoding is strict: unknown record types, operation codes or flags,
+//! stray bits in a bitmap, out-of-range key columns and leftover bytes are
+//! all errors. Bodies are decoded only after their frame's CRC matched, so
+//! these errors mean "written by another format version or a buggy
+//! writer" and surface as [`TrailError::Incompatible`].
 
-use crate::crc::crc32;
+use changetrail_core::{ColumnSchema, ColumnType, RowValue, SourceType, TableSchema};
+
+use crate::codec::{DecodeResult, Decoder, Encoder};
 use crate::error::{Result, TrailError};
-use changetrail_core::RowValue;
+use crate::reader::Record;
+use crate::writer::{UnitBuilder, UnitInfo};
 
-/// Magic 4-byte marker at the start of every trail record: "CDC" + format version.
-///
-/// Version history:
-/// - `CDC1`: column values as untagged JSON (lost their type on reload).
-/// - `CDC2`: column values as tagged JSON (`{"t":"uint","v":200}`), lossless.
-pub const TRAIL_MAGIC: [u8; 4] = *b"CDC2";
-
-/// Magic of the previous, no longer readable format version.
-pub const TRAIL_MAGIC_V1: [u8; 4] = *b"CDC1";
-
-/// Fixed header size in bytes:
-/// - 4 bytes Magic
-/// - 4 bytes Total Length (u32 LE)
-/// - 8 bytes LSN (u64 LE)
-/// - 8 bytes Timestamp Milliseconds (u64 LE)
-/// - 1 byte Record Type (u8)
-/// - 3 bytes Reserved / Flags
-pub const HEADER_SIZE: usize = 28;
-
-/// Footer size in bytes (4-byte CRC32 LE).
-pub const CRC_SIZE: usize = 4;
-
-/// Minimum valid record size on disk (empty payload).
-pub const MIN_RECORD_SIZE: usize = HEADER_SIZE + CRC_SIZE;
-
-/// Maximum allowable record size (64 MB safety limit to prevent OOM on corrupt length).
-pub const MAX_RECORD_SIZE: usize = 64 * 1024 * 1024;
-
-/// Type marker for records stored in a trail segment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum RecordType {
-    /// Transaction begin marker (corresponds to QUERY_EVENT "BEGIN")
-    Begin = 0x01,
-    /// Row-level change mutation (WRITE_ROWS, UPDATE_ROWS, DELETE_ROWS)
-    Change = 0x02,
-    /// Transaction commit marker (corresponds to XID_EVENT)
-    Commit = 0x03,
-    /// Periodic heartbeat marker
-    Heartbeat = 0x04,
-    /// DDL / Schema change marker
-    Schema = 0x05,
+/// Record type codes (spec §4.3). Part of the format: never renumber.
+pub mod record_type {
+    pub const SOURCE_INFO: u8 = 0x01;
+    pub const TABLE_SCHEMA: u8 = 0x02;
+    pub const BEGIN: u8 = 0x03;
+    pub const CHANGE: u8 = 0x04;
+    pub const COMMIT: u8 = 0x05;
+    pub const POSITION: u8 = 0x06;
+    pub const DDL: u8 = 0x07;
+    // 0x20–0x2F are reserved for snapshot records.
 }
 
-impl TryFrom<u8> for RecordType {
-    type Error = TrailError;
-
-    fn try_from(val: u8) -> std::result::Result<Self, Self::Error> {
-        match val {
-            0x01 => Ok(RecordType::Begin),
-            0x02 => Ok(RecordType::Change),
-            0x03 => Ok(RecordType::Commit),
-            0x04 => Ok(RecordType::Heartbeat),
-            0x05 => Ok(RecordType::Schema),
-            other => Err(TrailError::Corrupt(format!(
-                "Invalid or unsupported Trail RecordType byte: 0x{:02X}",
-                other
-            ))),
-        }
-    }
-}
-
-/// The specific row mutation operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Operation {
-    #[serde(rename = "c")]
-    Insert,
-    #[serde(rename = "u")]
-    Update,
-    #[serde(rename = "d")]
-    Delete,
-}
-
-/// Provenance metadata pinpointing exactly where a change originated in MySQL.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceCoordinates {
-    /// Server ID of the MySQL instance
-    pub server_id: u32,
-    /// Binlog file where this event occurred (e.g. "binlog.000006")
+/// A position in the source's change log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourcePos {
     pub binlog_file: String,
-    /// Byte offset in the binlog file
-    pub binlog_pos: u32,
-    /// Optional transaction ID
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub xid: Option<u64>,
+    pub binlog_pos: u64,
+    /// The source's executed GTID set at this position, once GTID support
+    /// exists; `None` until then.
+    pub gtid_set: Option<String>,
 }
 
-/// The structured payload of a Trail record.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "data")]
-pub enum RecordPayload {
+/// One MySQL GTID: the originating server's UUID and its transaction number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gtid {
+    pub server_uuid: [u8; 16],
+    pub gno: u64,
+}
+
+/// A row image: one entry per table column, in column order. `None` means
+/// the column isn't in this image (MySQL `binlog_row_image=MINIMAL` or
+/// `NOBLOB`); `Some(RowValue::Null)` is an SQL NULL.
+pub type Image = Vec<Option<RowValue>>;
+
+/// What happened to one row. Each operation carries exactly the images it
+/// has, so an insert without an after-image can't be built.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowChange {
+    Insert { after: Image },
+    Update { before: Image, after: Image },
+    Delete { before: Image },
+}
+
+/// The typed body of a trail record.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordBody {
+    /// First record of a trail: which server it captures, and from where.
+    SourceInfo {
+        server_uuid: String,
+        server_version: String,
+        start: SourcePos,
+    },
+    /// A table's schema, referred to by `table_ref` from `Change` records.
+    /// A new `table_ref` is used whenever a table's schema changes.
+    TableSchema { table_ref: u32, schema: TableSchema },
+    /// Start of a source transaction.
     Begin {
         xid: u64,
-        source: SourceCoordinates,
+        gtid: Option<Gtid>,
+        /// Source commit time, microseconds since the Unix epoch.
+        commit_ts_us: u64,
+        /// Number of `Change` records in the transaction.
+        change_count: u32,
+        start: SourcePos,
     },
-    Change {
-        op: Operation,
-        schema: String,
-        table: String,
-        source: SourceCoordinates,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        before: Option<HashMap<String, RowValue>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        after: Option<HashMap<String, RowValue>>,
-    },
+    /// One row change.
+    Change { table_ref: u32, change: RowChange },
+    /// End of a source transaction. `next` is where capture resumes.
     Commit {
         xid: u64,
-        source: SourceCoordinates,
+        gtid: Option<Gtid>,
+        next: SourcePos,
     },
-    Heartbeat {
-        source: SourceCoordinates,
-    },
-    Schema {
+    /// Progress without a transaction (idle source, filtered tables).
+    Position { next: SourcePos, ts_us: u64 },
+    /// A DDL statement, recorded for information.
+    Ddl {
         schema: String,
         query: String,
-        source: SourceCoordinates,
+        next: SourcePos,
     },
 }
 
-/// A framed, durable record stored sequentially in trail segment files.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TrailRecord {
-    /// Globally monotonic Log Sequence Number (LSN)
-    pub lsn: u64,
-    /// Timestamp in epoch milliseconds
-    pub timestamp_ms: u64,
-    /// Type of trail record
-    pub record_type: RecordType,
-    /// Structured payload
-    pub payload: RecordPayload,
+const OP_INSERT: u8 = 1;
+const OP_UPDATE: u8 = 2;
+const OP_DELETE: u8 = 3;
+
+const COLUMN_NULLABLE: u8 = 0x01;
+const COLUMN_INVISIBLE: u8 = 0x02;
+
+mod type_tag {
+    pub const INT: u8 = 1;
+    pub const FLOAT: u8 = 2;
+    pub const DOUBLE: u8 = 3;
+    pub const DECIMAL: u8 = 4;
+    pub const TEXT: u8 = 5;
+    pub const BYTES: u8 = 6;
+    pub const DATE: u8 = 7;
+    pub const TIME: u8 = 8;
+    pub const DATETIME: u8 = 9;
+    pub const TIMESTAMP: u8 = 10;
+    pub const YEAR: u8 = 11;
+    pub const ENUM: u8 = 12;
+    pub const SET: u8 = 13;
+    pub const BIT: u8 = 14;
+    pub const JSON: u8 = 15;
+    pub const GEOMETRY: u8 = 16;
 }
 
-impl TrailRecord {
-    /// Creates a BEGIN transaction record.
-    pub fn new_begin(lsn: u64, timestamp_ms: u64, xid: u64, source: SourceCoordinates) -> Self {
-        Self {
-            lsn,
-            timestamp_ms,
-            record_type: RecordType::Begin,
-            payload: RecordPayload::Begin { xid, source },
+impl RecordBody {
+    /// The record type code this body is stored under.
+    pub fn record_type(&self) -> u8 {
+        use record_type::*;
+        match self {
+            RecordBody::SourceInfo { .. } => SOURCE_INFO,
+            RecordBody::TableSchema { .. } => TABLE_SCHEMA,
+            RecordBody::Begin { .. } => BEGIN,
+            RecordBody::Change { .. } => CHANGE,
+            RecordBody::Commit { .. } => COMMIT,
+            RecordBody::Position { .. } => POSITION,
+            RecordBody::Ddl { .. } => DDL,
         }
     }
 
-    /// Creates a row-level CHANGE record.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_change(
-        lsn: u64,
-        timestamp_ms: u64,
-        op: Operation,
-        schema: String,
-        table: String,
-        source: SourceCoordinates,
-        before: Option<HashMap<String, RowValue>>,
-        after: Option<HashMap<String, RowValue>>,
-    ) -> Self {
-        Self {
-            lsn,
-            timestamp_ms,
-            record_type: RecordType::Change,
-            payload: RecordPayload::Change {
-                op,
+    /// Appends the body's bytes (not the frame) to `e`.
+    pub fn encode(&self, e: &mut Encoder<'_>) {
+        match self {
+            RecordBody::SourceInfo {
+                server_uuid,
+                server_version,
+                start,
+            } => {
+                e.str(server_uuid);
+                e.str(server_version);
+                put_pos(e, start);
+            }
+            RecordBody::TableSchema { table_ref, schema } => {
+                e.u32(*table_ref);
+                put_table_schema(e, schema);
+            }
+            RecordBody::Begin {
+                xid,
+                gtid,
+                commit_ts_us,
+                change_count,
+                start,
+            } => {
+                e.u64(*xid);
+                put_gtid(e, gtid);
+                e.u64(*commit_ts_us);
+                e.u32(*change_count);
+                put_pos(e, start);
+            }
+            RecordBody::Change { table_ref, change } => encode_change(e, *table_ref, change),
+            RecordBody::Commit { xid, gtid, next } => {
+                e.u64(*xid);
+                put_gtid(e, gtid);
+                put_pos(e, next);
+            }
+            RecordBody::Position { next, ts_us } => {
+                put_pos(e, next);
+                e.u64(*ts_us);
+            }
+            RecordBody::Ddl {
                 schema,
-                table,
-                source,
-                before,
-                after,
+                query,
+                next,
+            } => {
+                e.str(schema);
+                e.str(query);
+                put_pos(e, next);
+            }
+        }
+    }
+
+    /// The body's bytes on their own.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        self.encode(&mut Encoder::new(&mut buf));
+        buf
+    }
+
+    /// Decodes a body stored under `record_type`.
+    pub fn decode(record_type: u8, body: &[u8]) -> Result<Self> {
+        use record_type::*;
+        let mut d = Decoder::new(body);
+        let decoded = match record_type {
+            SOURCE_INFO => RecordBody::SourceInfo {
+                server_uuid: d.str()?.to_owned(),
+                server_version: d.str()?.to_owned(),
+                start: get_pos(&mut d)?,
             },
+            TABLE_SCHEMA => RecordBody::TableSchema {
+                table_ref: d.u32()?,
+                schema: get_table_schema(&mut d)?,
+            },
+            BEGIN => RecordBody::Begin {
+                xid: d.u64()?,
+                gtid: get_gtid(&mut d)?,
+                commit_ts_us: d.u64()?,
+                change_count: d.u32()?,
+                start: get_pos(&mut d)?,
+            },
+            CHANGE => {
+                let op_at = d.position();
+                let op = d.u8()?;
+                let table_ref = d.u32()?;
+                let change = match op {
+                    OP_INSERT => RowChange::Insert {
+                        after: get_image(&mut d)?,
+                    },
+                    OP_UPDATE => RowChange::Update {
+                        before: get_image(&mut d)?,
+                        after: get_image(&mut d)?,
+                    },
+                    OP_DELETE => RowChange::Delete {
+                        before: get_image(&mut d)?,
+                    },
+                    other => {
+                        return Err(d
+                            .error_at(op_at, format!("unknown operation {other}"))
+                            .into())
+                    }
+                };
+                RecordBody::Change { table_ref, change }
+            }
+            COMMIT => RecordBody::Commit {
+                xid: d.u64()?,
+                gtid: get_gtid(&mut d)?,
+                next: get_pos(&mut d)?,
+            },
+            POSITION => RecordBody::Position {
+                next: get_pos(&mut d)?,
+                ts_us: d.u64()?,
+            },
+            DDL => RecordBody::Ddl {
+                schema: d.str()?.to_owned(),
+                query: d.str()?.to_owned(),
+                next: get_pos(&mut d)?,
+            },
+            other => {
+                return Err(TrailError::Incompatible(format!(
+                    "unknown record type 0x{other:02X} (written by a newer version?)"
+                )))
+            }
+        };
+        d.finish()?;
+        Ok(decoded)
+    }
+}
+
+/// Encodes a `Change` body from borrowed parts, so a caller holding a
+/// [`RowChange`] (possibly with large values) needn't clone it into a
+/// [`RecordBody`]. Same bytes as `RecordBody::Change`.
+pub fn encode_change(e: &mut Encoder<'_>, table_ref: u32, change: &RowChange) {
+    match change {
+        RowChange::Insert { after } => {
+            e.u8(OP_INSERT);
+            e.u32(table_ref);
+            put_image(e, after);
+        }
+        RowChange::Update { before, after } => {
+            e.u8(OP_UPDATE);
+            e.u32(table_ref);
+            put_image(e, before);
+            put_image(e, after);
+        }
+        RowChange::Delete { before } => {
+            e.u8(OP_DELETE);
+            e.u32(table_ref);
+            put_image(e, before);
         }
     }
+}
 
-    /// Creates a COMMIT transaction record.
-    pub fn new_commit(lsn: u64, timestamp_ms: u64, xid: u64, source: SourceCoordinates) -> Self {
-        Self {
-            lsn,
-            timestamp_ms,
-            record_type: RecordType::Commit,
-            payload: RecordPayload::Commit { xid, source },
-        }
+impl Record {
+    /// Decodes this record's body.
+    pub fn decode(&self) -> Result<RecordBody> {
+        RecordBody::decode(self.record_type, &self.body).map_err(|e| match e {
+            TrailError::Incompatible(m) => {
+                TrailError::Incompatible(format!("record at LSN {}: {m}", self.lsn))
+            }
+            other => other,
+        })
+    }
+}
+
+impl UnitBuilder<'_> {
+    /// Adds a typed record to the unit; returns its LSN.
+    pub fn add_record(&mut self, body: &RecordBody) -> Result<u64> {
+        self.record(body.record_type(), |e| body.encode(e))
     }
 
-    /// Creates a HEARTBEAT record.
-    pub fn new_heartbeat(lsn: u64, timestamp_ms: u64, source: SourceCoordinates) -> Self {
-        Self {
-            lsn,
-            timestamp_ms,
-            record_type: RecordType::Heartbeat,
-            payload: RecordPayload::Heartbeat { source },
+    /// Adds a typed record that closes the unit, and writes the unit.
+    pub fn commit_record(self, body: &RecordBody) -> Result<UnitInfo> {
+        self.commit(body.record_type(), |e| body.encode(e))
+    }
+}
+
+// ── encoding helpers ──────────────────────────────────────────────────
+
+fn put_opt_str(e: &mut Encoder<'_>, s: &Option<String>) {
+    match s {
+        None => e.u8(0),
+        Some(s) => {
+            e.u8(1);
+            e.str(s);
         }
     }
+}
 
-    /// Encodes this record into framed binary bytes ready to append to disk:
-    /// `[Magic (4B)][Total Len (4B)][LSN (8B)][Timestamp (8B)][Type (1B)][Reserved (3B)][JSON Payload (NB)][CRC32 (4B)]`
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let payload_bytes = serde_json::to_vec(&self.payload).map_err(|e| {
-            TrailError::Storage(format!("Failed to serialize trail payload: {}", e))
-        })?;
+fn put_pos(e: &mut Encoder<'_>, pos: &SourcePos) {
+    e.str(&pos.binlog_file);
+    e.u64(pos.binlog_pos);
+    put_opt_str(e, &pos.gtid_set);
+}
 
-        let total_len = HEADER_SIZE + payload_bytes.len() + CRC_SIZE;
-        if total_len > MAX_RECORD_SIZE {
-            return Err(TrailError::Storage(format!(
-                "Trail record size {} exceeds maximum allowable limit of {} bytes",
-                total_len, MAX_RECORD_SIZE
-            )));
+fn put_gtid(e: &mut Encoder<'_>, gtid: &Option<Gtid>) {
+    match gtid {
+        None => e.u8(0),
+        Some(g) => {
+            e.u8(1);
+            e.raw(&g.server_uuid);
+            e.u64(g.gno);
         }
-
-        let mut buf = Vec::with_capacity(total_len);
-
-        // 1. Magic bytes (4 bytes)
-        buf.extend_from_slice(&TRAIL_MAGIC);
-
-        // 2. Total record length (4 bytes u32 LE)
-        buf.extend_from_slice(&(total_len as u32).to_le_bytes());
-
-        // 3. LSN (8 bytes u64 LE)
-        buf.extend_from_slice(&self.lsn.to_le_bytes());
-
-        // 4. Timestamp ms (8 bytes u64 LE)
-        buf.extend_from_slice(&self.timestamp_ms.to_le_bytes());
-
-        // 5. Record Type (1 byte u8)
-        buf.push(self.record_type as u8);
-
-        // 6. Reserved (3 bytes)
-        buf.extend_from_slice(&[0u8; 3]);
-
-        // 7. Payload bytes
-        buf.extend_from_slice(&payload_bytes);
-
-        // 8. CRC32 Checksum over all preceding bytes (header + payload)
-        let checksum = crc32(&buf);
-        buf.extend_from_slice(&checksum.to_le_bytes());
-
-        Ok(buf)
     }
+}
 
-    /// Decodes a single framed record from the start of `buf`.
-    ///
-    /// Returns:
-    /// - `Ok(Some((record, bytes_consumed)))`: A complete, validated record was parsed.
-    /// - `Ok(None)`: Buffer has insufficient bytes for a complete record (partial/torn write at EOF).
-    /// - `Err(...)`: Framing violation, invalid magic, or CRC32 checksum mismatch (corruption).
-    pub fn decode(buf: &[u8]) -> Result<Option<(TrailRecord, usize)>> {
-        // Must have at least enough bytes for the fixed header
-        if buf.len() < HEADER_SIZE {
-            return Ok(None);
+/// `column_count: varint, present bitmap (bit i of byte i/8 = column i),
+/// then each present value in column order.`
+fn put_image(e: &mut Encoder<'_>, image: &Image) {
+    e.varint(image.len() as u64);
+    let mut bitmap = vec![0u8; image.len().div_ceil(8)];
+    for (i, v) in image.iter().enumerate() {
+        if v.is_some() {
+            bitmap[i / 8] |= 1 << (i % 8);
         }
+    }
+    e.raw(&bitmap);
+    for v in image.iter().flatten() {
+        e.value(v);
+    }
+}
 
-        // 1. Verify Magic
-        if buf[0..4] == TRAIL_MAGIC_V1 {
-            return Err(TrailError::Incompatible(
-                "record is in trail format v1 (CDC1), written by an older build. \
-                 v1 stored column values without their types and cannot be read \
-                 losslessly; move the old trail directory aside and re-capture."
-                    .into(),
+fn put_labels(e: &mut Encoder<'_>, labels: &[String]) {
+    e.varint(labels.len() as u64);
+    for l in labels {
+        e.str(l);
+    }
+}
+
+fn put_column_type(e: &mut Encoder<'_>, t: &ColumnType) {
+    use type_tag::*;
+    match t {
+        ColumnType::Int { bytes, unsigned } => {
+            e.u8(INT);
+            e.u8(*bytes);
+            e.u8(u8::from(*unsigned));
+        }
+        ColumnType::Float => e.u8(FLOAT),
+        ColumnType::Double => e.u8(DOUBLE),
+        ColumnType::Decimal { precision, scale } => {
+            e.u8(DECIMAL);
+            e.u8(*precision);
+            e.u8(*scale);
+        }
+        ColumnType::Text { max_bytes } => {
+            e.u8(TEXT);
+            e.varint(*max_bytes);
+        }
+        ColumnType::Bytes { max_bytes, fixed } => {
+            e.u8(BYTES);
+            e.varint(*max_bytes);
+            e.u8(u8::from(*fixed));
+        }
+        ColumnType::Date => e.u8(DATE),
+        ColumnType::Time { fsp } => {
+            e.u8(TIME);
+            e.u8(*fsp);
+        }
+        ColumnType::DateTime { fsp } => {
+            e.u8(DATETIME);
+            e.u8(*fsp);
+        }
+        ColumnType::Timestamp { fsp } => {
+            e.u8(TIMESTAMP);
+            e.u8(*fsp);
+        }
+        ColumnType::Year => e.u8(YEAR),
+        ColumnType::Enum { labels } => {
+            e.u8(ENUM);
+            put_labels(e, labels);
+        }
+        ColumnType::Set { labels } => {
+            e.u8(SET);
+            put_labels(e, labels);
+        }
+        ColumnType::Bit { bits } => {
+            e.u8(BIT);
+            e.u8(*bits);
+        }
+        ColumnType::Json => e.u8(JSON),
+        ColumnType::Geometry => e.u8(GEOMETRY),
+    }
+}
+
+fn put_table_schema(e: &mut Encoder<'_>, s: &TableSchema) {
+    e.str(&s.schema);
+    e.str(&s.table);
+    e.varint(s.columns.len() as u64);
+    for c in &s.columns {
+        e.str(&c.name);
+        let mut flags = 0;
+        if c.nullable {
+            flags |= COLUMN_NULLABLE;
+        }
+        if !c.visible {
+            flags |= COLUMN_INVISIBLE;
+        }
+        e.u8(flags);
+        put_column_type(e, &c.column_type);
+        e.u8(c.source_type.code);
+        e.u16(c.source_type.meta);
+        e.varint(u64::from(c.source_type.collation));
+    }
+    e.varint(s.primary_key.len() as u64);
+    for &i in &s.primary_key {
+        e.varint(i as u64);
+    }
+}
+
+// ── decoding helpers ──────────────────────────────────────────────────
+
+fn get_opt_str(d: &mut Decoder<'_>) -> DecodeResult<Option<String>> {
+    Ok(if d.bool()? {
+        Some(d.str()?.to_owned())
+    } else {
+        None
+    })
+}
+
+fn get_pos(d: &mut Decoder<'_>) -> DecodeResult<SourcePos> {
+    Ok(SourcePos {
+        binlog_file: d.str()?.to_owned(),
+        binlog_pos: d.u64()?,
+        gtid_set: get_opt_str(d)?,
+    })
+}
+
+fn get_gtid(d: &mut Decoder<'_>) -> DecodeResult<Option<Gtid>> {
+    if !d.bool()? {
+        return Ok(None);
+    }
+    Ok(Some(Gtid {
+        server_uuid: d.raw(16)?.try_into().expect("16 bytes"),
+        gno: d.u64()?,
+    }))
+}
+
+/// A count that must fit in what's left of the body, given that each item
+/// takes at least `bits_per_item` bits. Checked before allocating.
+fn get_count(d: &mut Decoder<'_>, bits_per_item: u64, what: &str) -> DecodeResult<usize> {
+    let at = d.position();
+    let n = d.varint()?;
+    if n > d.remaining() as u64 * 8 / bits_per_item {
+        return Err(d.error_at(
+            at,
+            format!(
+                "{what} count {n} can't fit in the remaining {} bytes",
+                d.remaining()
+            ),
+        ));
+    }
+    Ok(n as usize)
+}
+
+fn get_image(d: &mut Decoder<'_>) -> DecodeResult<Image> {
+    // Each column takes at least one bitmap bit.
+    let count = get_count(d, 1, "column")?;
+    let bitmap = d.raw(count.div_ceil(8))?;
+    if count % 8 != 0 && bitmap[count / 8] >> (count % 8) != 0 {
+        return Err(d.error("image bitmap has bits set beyond the last column"));
+    }
+    let mut image = Vec::with_capacity(count);
+    for i in 0..count {
+        image.push(if bitmap[i / 8] & (1 << (i % 8)) != 0 {
+            Some(d.value()?)
+        } else {
+            None
+        });
+    }
+    Ok(image)
+}
+
+fn get_labels(d: &mut Decoder<'_>) -> DecodeResult<Vec<String>> {
+    let count = get_count(d, 8, "label")?;
+    (0..count).map(|_| d.str().map(str::to_owned)).collect()
+}
+
+fn get_column_type(d: &mut Decoder<'_>) -> DecodeResult<ColumnType> {
+    use type_tag::*;
+    let at = d.position();
+    Ok(match d.u8()? {
+        INT => ColumnType::Int {
+            bytes: d.u8()?,
+            unsigned: d.bool()?,
+        },
+        FLOAT => ColumnType::Float,
+        DOUBLE => ColumnType::Double,
+        DECIMAL => ColumnType::Decimal {
+            precision: d.u8()?,
+            scale: d.u8()?,
+        },
+        TEXT => ColumnType::Text {
+            max_bytes: d.varint()?,
+        },
+        BYTES => ColumnType::Bytes {
+            max_bytes: d.varint()?,
+            fixed: d.bool()?,
+        },
+        DATE => ColumnType::Date,
+        TIME => ColumnType::Time { fsp: d.u8()? },
+        DATETIME => ColumnType::DateTime { fsp: d.u8()? },
+        TIMESTAMP => ColumnType::Timestamp { fsp: d.u8()? },
+        YEAR => ColumnType::Year,
+        ENUM => ColumnType::Enum {
+            labels: get_labels(d)?,
+        },
+        SET => ColumnType::Set {
+            labels: get_labels(d)?,
+        },
+        BIT => ColumnType::Bit { bits: d.u8()? },
+        JSON => ColumnType::Json,
+        GEOMETRY => ColumnType::Geometry,
+        other => return Err(d.error_at(at, format!("unknown column type tag {other}"))),
+    })
+}
+
+fn get_table_schema(d: &mut Decoder<'_>) -> DecodeResult<TableSchema> {
+    let schema = d.str()?.to_owned();
+    let table = d.str()?.to_owned();
+    // A column takes at least name length + flags + type + source = 5 bytes.
+    let count = get_count(d, 40, "column")?;
+    let mut columns = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = d.str()?.to_owned();
+        let flags_at = d.position();
+        let flags = d.u8()?;
+        if flags & !(COLUMN_NULLABLE | COLUMN_INVISIBLE) != 0 {
+            return Err(d.error_at(flags_at, format!("unknown column flags 0x{flags:02X}")));
+        }
+        let column_type = get_column_type(d)?;
+        let code = d.u8()?;
+        let meta = d.u16()?;
+        let collation_at = d.position();
+        let collation = u32::try_from(d.varint()?)
+            .map_err(|_| d.error_at(collation_at, "collation id exceeds 32 bits"))?;
+        columns.push(ColumnSchema {
+            name,
+            column_type,
+            nullable: flags & COLUMN_NULLABLE != 0,
+            visible: flags & COLUMN_INVISIBLE == 0,
+            source_type: SourceType {
+                code,
+                meta,
+                collation,
+            },
+        });
+    }
+    let pk_count = get_count(d, 8, "primary-key column")?;
+    let mut primary_key = Vec::with_capacity(pk_count);
+    for _ in 0..pk_count {
+        let at = d.position();
+        let index = d.varint()?;
+        if index >= count as u64 {
+            return Err(d.error_at(
+                at,
+                format!("primary-key column {index} doesn't exist ({count} columns)"),
             ));
         }
-        if buf[0..4] != TRAIL_MAGIC {
-            return Err(TrailError::Corrupt(format!(
-                "Invalid Trail record magic bytes: [0x{:02X}, 0x{:02X}, 0x{:02X}, 0x{:02X}] (expected 'CDC2')",
-                buf[0], buf[1], buf[2], buf[3]
-            )));
-        }
-
-        // 2. Read Total Length
-        let total_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
-
-        if total_len < MIN_RECORD_SIZE {
-            return Err(TrailError::Corrupt(format!(
-                "Corrupt Trail record length: {} bytes (minimum is {} bytes)",
-                total_len, MIN_RECORD_SIZE
-            )));
-        }
-
-        if total_len > MAX_RECORD_SIZE {
-            return Err(TrailError::Corrupt(format!(
-                "Trail record length {} bytes exceeds safety limit {}",
-                total_len, MAX_RECORD_SIZE
-            )));
-        }
-
-        // Incomplete record: wait for more bytes from disk
-        if buf.len() < total_len {
-            return Ok(None);
-        }
-
-        // 3. Verify CRC32 Checksum
-        let payload_and_header = &buf[..total_len - CRC_SIZE];
-        let expected_crc = u32::from_le_bytes([
-            buf[total_len - 4],
-            buf[total_len - 3],
-            buf[total_len - 2],
-            buf[total_len - 1],
-        ]);
-
-        let actual_crc = crc32(payload_and_header);
-        if actual_crc != expected_crc {
-            return Err(TrailError::Corrupt(format!(
-                "Trail record CRC32 mismatch! Expected 0x{:08X}, computed 0x{:08X} (data corruption detected)",
-                expected_crc, actual_crc
-            )));
-        }
-
-        // 4. Parse Header Fields
-        let lsn = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-        let timestamp_ms = u64::from_le_bytes(buf[16..24].try_into().unwrap());
-        let record_type = RecordType::try_from(buf[24])?;
-
-        // 5. Parse Payload. The CRC32 matched, so these are exactly the bytes
-        // that were written: a failure here means "written by a build with a
-        // different payload schema", not corruption.
-        let payload_slice = &buf[HEADER_SIZE..total_len - CRC_SIZE];
-        let payload: RecordPayload = serde_json::from_slice(payload_slice).map_err(|e| {
-            TrailError::Incompatible(format!(
-                "LSN {lsn}: payload passed its CRC32 check but cannot be decoded: {e}"
-            ))
-        })?;
-
-        Ok(Some((
-            TrailRecord {
-                lsn,
-                timestamp_ms,
-                record_type,
-                payload,
-            },
-            total_len,
-        )))
+        primary_key.push(index as usize);
     }
+    Ok(TableSchema {
+        schema,
+        table,
+        columns,
+        primary_key,
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_source() -> SourceCoordinates {
-        SourceCoordinates {
-            server_id: 1,
-            binlog_file: "binlog.000006".to_string(),
-            binlog_pos: 1540,
-            xid: Some(42),
-        }
-    }
-
-    #[test]
-    fn test_trail_record_encode_decode_roundtrip() {
-        let mut row_after = HashMap::new();
-        row_after.insert("id".to_string(), RowValue::UInt(101));
-        row_after.insert("name".to_string(), RowValue::Text("Keyboard".to_string()));
-        row_after.insert("price".to_string(), RowValue::Decimal("89.99".to_string()));
-        row_after.insert("raw".to_string(), RowValue::Bytes(vec![0xDE, 0xAD]));
-        let expected_after = row_after.clone();
-
-        let record = TrailRecord::new_change(
-            1,
-            1729000000123,
-            Operation::Insert,
-            "inventory".to_string(),
-            "products".to_string(),
-            sample_source(),
-            None,
-            Some(row_after),
-        );
-
-        let encoded = record.encode().unwrap();
-        assert!(encoded.len() > MIN_RECORD_SIZE);
-        assert_eq!(&encoded[0..4], &TRAIL_MAGIC);
-
-        // Decode
-        let (decoded, consumed) = TrailRecord::decode(&encoded).unwrap().unwrap();
-        assert_eq!(consumed, encoded.len());
-        assert_eq!(decoded.lsn, 1);
-        assert_eq!(decoded.timestamp_ms, 1729000000123);
-        assert_eq!(decoded.record_type, RecordType::Change);
-
-        match decoded.payload {
-            RecordPayload::Change {
-                op,
-                schema,
-                table,
-                after,
-                ..
-            } => {
-                assert_eq!(op, Operation::Insert);
-                assert_eq!(schema, "inventory");
-                assert_eq!(table, "products");
-                // Every value comes back as exactly the variant that was written
-                // (format v1 turned UInt → LongLong, Decimal/Bytes → String).
-                assert_eq!(after.unwrap(), expected_after);
-            }
-            _ => panic!("Expected Change payload"),
-        }
-    }
-
-    #[test]
-    fn test_trail_record_crc_corruption_detection() {
-        let record = TrailRecord::new_commit(10, 1729000000000, 42, sample_source());
-        let mut encoded = record.encode().unwrap();
-
-        // Corrupt a byte in the payload
-        let mid = encoded.len() / 2;
-        encoded[mid] ^= 0xFF;
-
-        // Decode must fail with CRC32 mismatch
-        let res = TrailRecord::decode(&encoded);
-        assert!(res.is_err());
-        let err_msg = res.unwrap_err().to_string();
-        assert!(err_msg.contains("CRC32 mismatch"));
-    }
-
-    #[test]
-    fn test_trail_record_torn_write_partial_buffer() {
-        let record = TrailRecord::new_begin(5, 1729000000000, 42, sample_source());
-        let encoded = record.encode().unwrap();
-
-        // Pass truncated slice: should return Ok(None) without panicking or erroring
-        assert_eq!(TrailRecord::decode(&encoded[..10]).unwrap(), None);
-        assert_eq!(
-            TrailRecord::decode(&encoded[..encoded.len() - 2]).unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn test_trail_record_v1_is_incompatible_not_corrupt() {
-        let mut encoded = TrailRecord::new_begin(1, 0, 1, sample_source())
-            .encode()
-            .unwrap();
-        encoded[0..4].copy_from_slice(&TRAIL_MAGIC_V1);
-        let err = TrailRecord::decode(&encoded).unwrap_err();
-        assert!(matches!(err, TrailError::Incompatible(_)), "{err}");
-    }
-
-    #[test]
-    fn test_trail_record_invalid_magic() {
-        let mut bad_buf = vec![0x00, 0x00, 0x00, 0x00];
-        bad_buf.extend_from_slice(&[0u8; 30]);
-
-        let res = TrailRecord::decode(&bad_buf);
-        assert!(res.is_err());
-        assert!(res
-            .unwrap_err()
-            .to_string()
-            .contains("Invalid Trail record magic"));
-    }
-}
+mod tests;

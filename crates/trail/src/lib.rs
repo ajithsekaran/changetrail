@@ -1,8 +1,9 @@
-//! Append-only, checksummed trail storage (store-and-forward).
+//! Append-only, checksummed trail storage (trail format v3).
 //!
-//! A capture process appends [`TrailRecord`]s through a [`TrailWriter`]; any
-//! number of downstream consumers read them independently via [`TrailReader`],
-//! each persisting its own [`ConsumerCursor`].
+//! The format is specified in `docs/design/trail-format-v3.md`. A capture
+//! process appends atomic units through a [`TrailWriter`]; any number of
+//! consumers read them independently through a [`TrailReader`], each with
+//! its own [`Cursor`]. [`RecordBody`] gives the records their meaning.
 
 pub mod codec;
 pub mod crc;
@@ -15,19 +16,20 @@ pub mod reader;
 pub mod record;
 pub mod scan;
 pub mod segment;
+pub mod tail;
 #[cfg(test)]
 mod testutil;
-pub mod v3;
 pub mod writer;
 
-pub use crc::{crc32, crc32c};
+pub use crc::crc32c;
 pub use error::{Result, TrailError};
 pub use fsutil::write_atomic;
 pub use lock::TrailLock;
-pub use reader::{ConsumerCursor, TrailReader};
-pub use record::{
-    Operation, RecordPayload, RecordType, SourceCoordinates, TrailRecord, HEADER_SIZE,
-    MAX_RECORD_SIZE, MIN_RECORD_SIZE, TRAIL_MAGIC, TRAIL_MAGIC_V1,
-};
+pub use reader::{Cursor, Record, TrailReader, Unit, CONSUMERS_DIR};
+pub use record::{encode_change, record_type, Gtid, Image, RecordBody, RowChange, SourcePos};
 pub use segment::{SegmentHeader, TrailId};
-pub use writer::{SyncPolicy, TrailWriter, DEFAULT_MAX_SEGMENT_SIZE};
+pub use tail::{read_tail, SourceInfo, TrailTail};
+pub use writer::{
+    RecoveryReport, SyncPolicy, TrailWriter, UnitBuilder, UnitInfo, WriterOptions,
+    DEFAULT_MAX_SEGMENT_SIZE,
+};

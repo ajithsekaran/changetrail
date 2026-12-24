@@ -15,7 +15,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
-use changetrail_storage::SyncPolicy;
+use changetrail_storage::{SourcePos, SyncPolicy};
 use figment::providers::{Env, Format, Toml};
 use figment::Figment;
 use serde::{Deserialize, Serialize};
@@ -56,10 +56,45 @@ pub struct SourceConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CaptureConfig {
-    /// File that records the last committed binlog position.
-    pub checkpoint_file: PathBuf,
+    /// Where a new trail starts reading the source. Capture always resumes
+    /// an existing trail from the trail itself; this setting must then match
+    /// where that trail started, or be `"current"`.
+    pub start_position: StartPosition,
     /// How often the server sends heartbeat events when the binlog is idle.
     pub heartbeat_interval_secs: u64,
+    /// While no transactions arrive, how often the advancing source
+    /// position is recorded in the trail (so an idle source's old binlogs
+    /// can be purged without breaking the next restart).
+    pub position_interval_secs: u64,
+}
+
+/// `"current"` (the server's current binlog position) or
+/// `{ file = "binlog.000042", pos = 4 }`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum StartPosition {
+    Keyword(StartKeyword),
+    At { file: String, pos: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartKeyword {
+    Current,
+}
+
+impl StartPosition {
+    /// The explicit position, if one was given.
+    pub fn explicit(&self) -> Option<SourcePos> {
+        match self {
+            StartPosition::Keyword(StartKeyword::Current) => None,
+            StartPosition::At { file, pos } => Some(SourcePos {
+                binlog_file: file.clone(),
+                binlog_pos: *pos,
+                gtid_set: None,
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -118,8 +153,9 @@ fn default_port() -> u16 {
 impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
-            checkpoint_file: PathBuf::from("checkpoint.json"),
+            start_position: StartPosition::Keyword(StartKeyword::Current),
             heartbeat_interval_secs: 5,
+            position_interval_secs: 10,
         }
     }
 }
@@ -146,7 +182,7 @@ impl Default for DemoConsumerConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            consumer_id: "postgres_target".to_string(),
+            consumer_id: "demo".to_string(),
             poll_interval_ms: 500,
         }
     }
@@ -186,6 +222,19 @@ impl Config {
         }
         if self.capture.heartbeat_interval_secs == 0 {
             bail!("capture.heartbeat_interval_secs must be at least 1");
+        }
+        if self.capture.position_interval_secs == 0 {
+            bail!("capture.position_interval_secs must be at least 1");
+        }
+        if let StartPosition::At { file, pos } = &self.capture.start_position {
+            // Every binlog file starts with a 4-byte magic number, and
+            // COM_BINLOG_DUMP takes a 32-bit position.
+            if file.is_empty() || *pos < 4 || *pos > u64::from(u32::MAX) {
+                bail!(
+                    "capture.start_position: file must be non-empty and pos between 4 and {}",
+                    u32::MAX
+                );
+            }
         }
         if self.trail.max_segment_size_mb == 0 {
             bail!("trail.max_segment_size_mb must be at least 1");
@@ -263,6 +312,49 @@ mod tests {
         assert_eq!(c.trail.max_segment_size_bytes(), 128 * 1024 * 1024);
         assert!(matches!(c.trail.sync_policy, SyncPolicyConfig::OnCommit));
         assert_eq!(c.capture.heartbeat_interval_secs, 5);
+        assert_eq!(c.capture.position_interval_secs, 10);
+        assert_eq!(c.capture.start_position.explicit(), None);
+    }
+
+    #[test]
+    fn start_position_accepts_current_or_a_file_and_offset() {
+        let c = parse(&format!(
+            "{MINIMAL}\n[capture]\nstart_position = \"current\"\n"
+        ))
+        .unwrap();
+        assert_eq!(c.capture.start_position.explicit(), None);
+
+        let c = parse(&format!(
+            "{MINIMAL}\n[capture]\nstart_position = {{ file = \"binlog.000042\", pos = 157 }}\n"
+        ))
+        .unwrap();
+        let pos = c.capture.start_position.explicit().unwrap();
+        assert_eq!(
+            (pos.binlog_file.as_str(), pos.binlog_pos),
+            ("binlog.000042", 157)
+        );
+
+        for bad in [
+            "start_position = \"latest\"",
+            "start_position = { file = \"binlog.000001\", pos = 0 }",
+            "start_position = { file = \"\", pos = 4 }",
+        ] {
+            assert!(
+                parse(&format!("{MINIMAL}\n[capture]\n{bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn removed_checkpoint_file_setting_is_rejected() {
+        // The trail is the checkpoint now; an old config must not silently
+        // keep a setting that no longer does anything.
+        let err = parse(&format!(
+            "{MINIMAL}\n[capture]\ncheckpoint_file = \"x.json\"\n"
+        ))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("checkpoint_file"), "{err:#}");
     }
 
     #[test]

@@ -12,6 +12,7 @@ name = "changetrail"
 path = "src/main.rs"
 
 [dependencies]
+changetrail-core.workspace = true
 mysql-binlog.workspace = true
 changetrail-storage.workspace = true
 changetrail-capture.workspace = true

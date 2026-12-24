@@ -1,6 +1,6 @@
 use super::*;
 use crate::testutil::row_value;
-use crate::v3::{TrailReader, TrailWriter, WriterOptions};
+use crate::{TrailReader, TrailWriter, WriterOptions};
 use proptest::collection::vec;
 use proptest::prelude::*;
 

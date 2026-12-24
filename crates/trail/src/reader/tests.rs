@@ -1,6 +1,6 @@
 use super::*;
 use crate::head::HEAD_FILE_NAME;
-use crate::v3::writer::{SyncPolicy, TrailWriter, UnitInfo, WriterOptions};
+use crate::writer::{SyncPolicy, TrailWriter, UnitInfo, WriterOptions};
 
 const SCHEMA: u8 = 0x02;
 const BEGIN: u8 = 0x03;

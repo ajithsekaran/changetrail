@@ -1,6 +1,6 @@
 [package]
 name = "changetrail-capture"
-description = "Reconstructs committed transactions from MySQL binlog events and checkpoints progress"
+description = "Reconstructs committed transactions from MySQL binlog events and writes them to the trail"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,5 +13,3 @@ mysql-binlog.workspace = true
 changetrail-storage.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-serde.workspace = true
-serde_json.workspace = true

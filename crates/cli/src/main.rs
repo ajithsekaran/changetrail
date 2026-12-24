@@ -1,11 +1,15 @@
 mod config;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use changetrail_capture::{Checkpoint, CheckpointManager, TransactionAccumulator};
-use changetrail_storage::{TrailReader, TrailWriter};
+use changetrail_capture::{format_image, CaptureEvent, TrailOutput, TransactionAccumulator};
+use changetrail_core::TableSchema;
+use changetrail_storage::{
+    RecordBody, RowChange, SourceInfo, SourcePos, TrailReader, WriterOptions,
+};
 use clap::{Parser, Subcommand};
 use mysql_binlog::network;
 use mysql_binlog::protocol::constants::*;
@@ -76,6 +80,23 @@ fn init_logging(configured_filter: &str) -> anyhow::Result<()> {
 }
 
 async fn run_capture(config: Config) -> anyhow::Result<()> {
+    refuse_leftover_checkpoint()?;
+
+    // 1. The trail first: take its lock and run recovery before touching
+    // MySQL, so a second capture on the same directory fails immediately
+    // and the resume position is known before connecting.
+    let trail_dir = &config.trail.dir;
+    let mut output = TrailOutput::open(
+        trail_dir,
+        WriterOptions {
+            max_segment_size: config.trail.max_segment_size_bytes(),
+            sync_policy: config.trail.sync_policy.into(),
+        },
+    )
+    .with_context(|| format!("opening the trail in '{}'", trail_dir.display()))?;
+    log_trail_opened(&output);
+
+    // 2. MySQL: one connection streams the binlog, the other runs queries.
     let source = &config.source;
     let opts = ConnectionOptions {
         host: &source.host,
@@ -83,91 +104,96 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
         user: &source.user,
         password: source.password.expose(),
     };
-
-    // 1. Connection #1: Main Binlog Dump Connection
     let mut conn = Connection::connect(opts).await?;
-
-    // 2. Connection #2: metadata queries (the dump connection is busy streaming)
     let mut meta_conn = Connection::connect(opts).await?;
-
     info!(
         "Connected to MySQL as '{}'. Connection ID: {}, Server Version: {}",
         source.user, conn.connection_id, conn.server_version
     );
-
     validate_source_settings(&mut meta_conn).await?;
+    let (server_uuid, server_version) = server_identity(&mut meta_conn).await?;
 
-    let res = conn.query("SHOW BINARY LOGS;").await?;
-    println!("\n=== MySQL Binary Logs ===");
-    println!(
-        "Columns: {:?}",
-        res.columns.iter().map(|c| &c.name).collect::<Vec<_>>()
-    );
-    for row in &res.rows {
-        println!("  Row: {:?}", row);
-    }
-    println!();
+    // 3. Where to start: the trail's own position, or for a new trail the
+    // configured start.
+    let start = match output.source() {
+        Some(trail_source) => {
+            if trail_source.server_uuid != server_uuid {
+                anyhow::bail!(
+                    "this trail was captured from MySQL server {} but {}:{} is server {}. \
+                     Resuming would read positions that mean nothing on this server. Point \
+                     capture at the original server, or use a new trail directory",
+                    trail_source.server_uuid,
+                    source.host,
+                    source.port,
+                    server_uuid
+                );
+            }
+            if let Some(configured) = config.capture.start_position.explicit() {
+                if configured != trail_source.start {
+                    anyhow::bail!(
+                        "capture.start_position is {}:{}, but this trail started at {}:{}. \
+                         An existing trail always resumes from its own position; set \
+                         start_position = \"current\" or use a new trail directory",
+                        configured.binlog_file,
+                        configured.binlog_pos,
+                        trail_source.start.binlog_file,
+                        trail_source.start.binlog_pos
+                    );
+                }
+            }
+            let resume = output
+                .resume_from()
+                .cloned()
+                .context("the trail has a source but no resume position")?;
+            info!(
+                "📍 Resuming from the trail at {}:{}",
+                resume.binlog_file, resume.binlog_pos
+            );
+            resume
+        }
+        None => {
+            let start = match config.capture.start_position.explicit() {
+                Some(pos) => pos,
+                None => {
+                    let (file, pos) = meta_conn.get_master_status().await?;
+                    SourcePos {
+                        binlog_file: file,
+                        binlog_pos: u64::from(pos),
+                        gtid_set: None,
+                    }
+                }
+            };
+            output.start(SourceInfo {
+                server_uuid: server_uuid.clone(),
+                server_version,
+                start: start.clone(),
+            })?;
+            info!(
+                "📍 New trail for server {server_uuid}, starting at {}:{}",
+                start.binlog_file, start.binlog_pos
+            );
+            start
+        }
+    };
+    let start_pos = u32::try_from(start.binlog_pos)
+        .with_context(|| format!("binlog position {} exceeds 32 bits", start.binlog_pos))?;
 
-    // Inform MySQL server that our replica session supports CRC32 binlog checksums
-    info!("Setting @master_binlog_checksum = @@global.binlog_checksum...");
+    // 4. Become a replica and start the binlog stream.
+    // Tell the server we understand CRC32 event checksums.
     conn.query("SET @master_binlog_checksum = @@global.binlog_checksum;")
         .await?;
-
-    // Request replication heartbeats while the binlog is idle (value is in nanoseconds)
+    // Heartbeats while the binlog is idle (the value is in nanoseconds).
     let heartbeat_secs = config.capture.heartbeat_interval_secs;
-    info!("Setting @master_heartbeat_period = {}s...", heartbeat_secs);
     conn.query(&format!(
         "SET @master_heartbeat_period = {};",
         heartbeat_secs * 1_000_000_000
     ))
     .await?;
-
-    // Send COM_REGISTER_SLAVE to register as a replication slave
     info!(
-        "Registering as replication slave with server_id={}...",
+        "Registering as a replica with server_id={}",
         source.server_id
     );
     conn.register_slave(source.server_id).await?;
-    info!("Slave registration completed");
-
-    // Initialize Checkpoint Manager for progress persistence
-    let checkpoint_mgr = CheckpointManager::new(&config.capture.checkpoint_file);
-
-    // Determine starting binlog coordinates:
-    // 1. If checkpoint exists, resume from saved checkpoint position.
-    // 2. Otherwise, dynamically discover active master coordinates from MySQL.
-    let (mut current_binlog_file, start_pos) = match checkpoint_mgr.load()? {
-        Some(cp) => {
-            info!(
-                "📍 Found saved checkpoint: file={}, pos={}, last_xid={:?}. Resuming CDC stream...",
-                cp.binlog_file, cp.binlog_pos, cp.xid
-            );
-            (cp.binlog_file, cp.binlog_pos)
-        }
-        None => {
-            info!("No checkpoint file found. Discovering current master status from MySQL...");
-            let (file, pos) = meta_conn.get_master_status().await?;
-            info!(
-                "📍 Discovered active master coordinates: file={}, pos={}. Streaming live changes...",
-                file, pos
-            );
-            (file, pos)
-        }
-    };
-
-    // Initialize Trail Storage Engine (Store-and-Forward Trail Files)
-    let trail_dir = &config.trail.dir;
-    let mut trail_writer = TrailWriter::open_with_options(
-        trail_dir,
-        config.trail.max_segment_size_bytes(),
-        config.trail.sync_policy.into(),
-    )?;
-    info!(
-        "📁 Trail Storage Engine active at '{}' (Segment #{}, Next LSN: {})",
-        trail_dir.display(),
-        trail_writer.current_segment_id(),
-        trail_writer.next_lsn()
-    );
 
     // The demo consumer runs as a separate task; its handle is watched by the
     // main loop below so that if it fails, the whole engine stops loudly
@@ -177,14 +203,9 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
         .enabled
         .then(|| spawn_demo_consumer(trail_dir.clone(), config.demo_consumer.clone()));
 
-    info!(
-        "Requesting binlog dump for {} at pos {}...",
-        current_binlog_file, start_pos
-    );
-    conn.request_binlog_dump(source.server_id, &current_binlog_file, start_pos)
+    conn.request_binlog_dump(source.server_id, &start.binlog_file, start_pos)
         .await?;
-
-    info!("🚀 Streaming live binlog events from MySQL (Ctrl+C or SIGTERM to stop)...");
+    info!("🚀 Streaming binlog events (Ctrl+C or SIGTERM to stop)...");
 
     // Register signal listeners once, before the loop. A listener buffers a
     // signal that arrives while the loop is busy (e.g. writing a large
@@ -192,7 +213,9 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
     let mut shutdown = ShutdownSignals::register().context("installing signal handlers")?;
 
     let mut accumulator = TransactionAccumulator::new();
-    let mut event_count: u64 = 0;
+    let mut current_file = start.binlog_file.clone();
+    let position_interval = Duration::from_secs(config.capture.position_interval_secs);
+    let mut last_recorded = Instant::now();
 
     loop {
         let event_bytes: Vec<u8> = tokio::select! {
@@ -204,7 +227,7 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
                 return Err(demo_consumer_exit_error(result));
             }
             signal = shutdown.recv() => {
-                info!("🛑 Received {signal}. Gracefully closing CDC engine...");
+                info!("🛑 Received {signal}. Stopping capture...");
                 break;
             }
         };
@@ -227,118 +250,142 @@ async fn run_capture(config: Config) -> anyhow::Result<()> {
         }
 
         let header = BinlogEventHeader::parse(&event_bytes)?;
-        event_count += 1;
-
         match header.event_type {
             HEARTBEAT_LOG_EVENT => {
-                // Keep-alive heartbeat: log at trace/debug level so console stays clean
-                tracing::debug!(
-                    "Heartbeat received: server_id={}, next_pos={}",
-                    header.server_id,
-                    header.next_position
-                );
-            }
-            PREVIOUS_GTIDS_LOG_EVENT => {
-                tracing::debug!(
-                    "Previous GTIDs event received (pos={})",
-                    header.next_position
-                );
-            }
-            ROTATE_EVENT => match RotateEvent::parse(&event_bytes) {
-                Ok(rotate) => {
-                    info!(
-                        "🔄 Binlog rotated: old_file={}, new_file={}, next_pos={}",
-                        current_binlog_file, rotate.filename, rotate.next_position
-                    );
-                    current_binlog_file = rotate.filename;
+                // The server is idle and caught up: its position is a
+                // transaction boundary. Record it now and then (defect B7).
+                let resume = output
+                    .resume_from()
+                    .map(|p| (p.binlog_file.as_str(), p.binlog_pos));
+                let here = (current_file.as_str(), u64::from(header.next_position));
+                if header.next_position != 0
+                    && !accumulator.in_transaction()
+                    && resume != Some(here)
+                    && last_recorded.elapsed() >= position_interval
+                {
+                    let next = SourcePos {
+                        binlog_file: current_file.clone(),
+                        binlog_pos: u64::from(header.next_position),
+                        gtid_set: None,
+                    };
+                    output.write_position(next, unix_micros())?;
+                    last_recorded = Instant::now();
+                    tracing::debug!("position recorded: {current_file}:{}", header.next_position);
                 }
-                Err(e) => {
-                    tracing::warn!("Failed to parse ROTATE_EVENT: {}", e);
+            }
+            ROTATE_EVENT => {
+                let rotate = RotateEvent::parse(&event_bytes)?;
+                if rotate.filename != current_file {
+                    info!("🔄 Binlog rotated: {current_file} -> {}", rotate.filename);
                 }
-            },
-            FORMAT_DESCRIPTION_EVENT => {
-                info!(
-                    "📄 Format description event received (server_id={})",
-                    header.server_id
-                );
+                current_file = rotate.filename;
             }
             TABLE_MAP_EVENT => {
                 // Column names, signedness and charsets travel inside the event
                 // (binlog_row_metadata=FULL), so no INFORMATION_SCHEMA lookup.
-                let table_map = TableMapEvent::parse(&event_bytes)?;
-                tracing::debug!(
-                    "TABLE_MAP: table_id={}, table={}.{}, cols={:?}",
-                    table_map.table_id,
-                    table_map.schema,
-                    table_map.table,
-                    table_map
-                        .columns
-                        .iter()
-                        .map(|c| &c.name)
-                        .collect::<Vec<_>>()
-                );
-                accumulator.register_table(table_map);
+                accumulator.register_table(TableMapEvent::parse(&event_bytes)?);
             }
-            _ => {
-                tracing::debug!(
-                    "Event #{}: type=0x{:02X}, len={}, next_pos={}",
-                    event_count,
-                    header.event_type,
-                    header.event_length,
-                    header.next_position
-                );
-            }
+            _ => {}
         }
 
-        // Process event through CDC Transaction Accumulator
-        if let Some(tx) = accumulator.process_event(&header, &event_bytes)? {
-            tx.print_summary();
-
-            // 1. Write transaction to local durable Trail Files
-            let trail_records = tx.to_trail_records(&current_binlog_file, header.server_id);
-            let mut first_lsn = 0;
-            let mut last_lsn = 0;
-            for mut record in trail_records {
-                let (_seg, _off) = trail_writer.append(&mut record)?;
-                if first_lsn == 0 {
-                    first_lsn = record.lsn;
-                }
-                last_lsn = record.lsn;
+        match accumulator.process_event(&header, &event_bytes)? {
+            Some(CaptureEvent::Transaction(tx)) => {
+                tx.print_summary();
+                let unit = output.write_transaction(&tx, &current_file)?;
+                last_recorded = Instant::now();
+                info!(
+                    "📝 Written to the trail: LSNs {}..{} in segment {}",
+                    unit.first_lsn, unit.last_lsn, unit.segment_id
+                );
             }
-
-            info!(
-                "📝 Written to Trail: LSNs {}..{} in Segment #{}",
-                first_lsn,
-                last_lsn,
-                trail_writer.current_segment_id()
-            );
-
-            // 2. Persist progress checkpoint atomically on transaction commit
-            let cp = Checkpoint::new(
-                current_binlog_file.clone(),
-                header.next_position,
-                Some(tx.xid),
-                Some(header.server_id),
-            );
-            // A checkpoint that silently stops advancing would make the next
-            // restart re-capture everything since (defect B1): stop instead.
-            checkpoint_mgr
-                .save(&cp)
-                .context("saving the capture checkpoint")?;
-            tracing::debug!(
-                "💾 Checkpoint saved: file={}, pos={}, xid={}",
-                cp.binlog_file,
-                cp.binlog_pos,
-                tx.xid
-            );
+            Some(CaptureEvent::Ddl {
+                schema,
+                query,
+                next_pos,
+            }) => {
+                let next = SourcePos {
+                    binlog_file: current_file.clone(),
+                    binlog_pos: u64::from(next_pos),
+                    gtid_set: None,
+                };
+                let unit = output.write_ddl(&schema, &query, next)?;
+                last_recorded = Instant::now();
+                info!("📝 DDL recorded at LSN {}: {query}", unit.last_lsn);
+            }
+            None => {}
         }
     }
 
     if let Some(handle) = demo_consumer.take() {
         handle.abort();
     }
-    info!("CDC Engine stopped successfully.");
+    info!("Capture stopped.");
     Ok(())
+}
+
+/// The trail is the checkpoint now. A `checkpoint.json` left over from an
+/// older version would be ignored, so refuse and say so instead.
+fn refuse_leftover_checkpoint() -> anyhow::Result<()> {
+    let old = std::path::Path::new("checkpoint.json");
+    if old.exists() {
+        anyhow::bail!(
+            "found checkpoint.json from an older changetrail version. The trail itself now \
+             records where capture resumes, so this file is no longer used. Move it (and the \
+             old trail directory, if any) aside and start again"
+        );
+    }
+    Ok(())
+}
+
+fn log_trail_opened(output: &TrailOutput) {
+    let w = output.writer();
+    let r = w.recovery();
+    if r.created {
+        info!(
+            "📁 Created trail {} in '{}'",
+            w.trail_id(),
+            w.dir().display()
+        );
+    } else {
+        info!(
+            "📁 Opened trail {} in '{}' (segment {}, next LSN {})",
+            w.trail_id(),
+            w.dir().display(),
+            w.current_segment_id(),
+            w.next_lsn()
+        );
+    }
+    if r.truncated_bytes > 0 || !r.removed_segments.is_empty() {
+        tracing::warn!(
+            "trail recovery cut {} unpublished bytes and removed segments {:?}; they will be \
+             captured again from MySQL",
+            r.truncated_bytes,
+            r.removed_segments
+        );
+    }
+}
+
+/// `@@server_uuid` identifies the server a trail belongs to (defect B6).
+async fn server_identity(conn: &mut Connection) -> anyhow::Result<(String, String)> {
+    let res = conn
+        .query("SELECT @@server_uuid, @@version")
+        .await
+        .context("reading the source server's identity")?;
+    let row = res.rows.first().context("no row reading @@server_uuid")?;
+    let uuid = row
+        .first()
+        .cloned()
+        .flatten()
+        .filter(|u| !u.is_empty())
+        .context("the source server has no server_uuid")?;
+    let version = row.get(1).cloned().flatten().unwrap_or_default();
+    Ok((uuid, version))
+}
+
+fn unix_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64)
 }
 
 /// Shutdown requests: Ctrl+C (SIGINT) and, on Unix, SIGTERM, which is what
@@ -473,7 +520,7 @@ async fn validate_source_settings(conn: &mut Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Temporary in-process consumer that tails the trail and logs each record.
+/// Temporary in-process consumer that tails the trail and logs each change.
 /// It stands in for the real `apply` command until sinks exist.
 ///
 /// Returns only on failure; the caller treats that as fatal.
@@ -483,55 +530,74 @@ fn spawn_demo_consumer(
 ) -> JoinHandle<anyhow::Result<()>> {
     tokio::spawn(async move {
         let id = cfg.consumer_id;
-        let mut reader = TrailReader::open(&trail_dir, id.as_str())
+        let mut reader = TrailReader::open(&trail_dir, &id)
             .with_context(|| format!("opening trail reader '{id}' in '{}'", trail_dir.display()))?;
 
+        // Schemas in use where the cursor is: from the segment's preamble
+        // and anything since.
+        let mut tables: HashMap<u32, TableSchema> = HashMap::new();
+        reader.for_each_record_before_position(|record| {
+            if let RecordBody::TableSchema { table_ref, schema } = record.decode()? {
+                tables.insert(table_ref, schema);
+            }
+            Ok(())
+        })?;
         info!(
-            "🎯 Target Consumer '{}' initialized (Resuming from LSN #{})",
-            id,
-            reader.cursor().last_applied_lsn
+            "🎯 Consumer '{id}' resuming after LSN {} ({} known tables)",
+            reader.cursor().last_lsn,
+            tables.len()
         );
 
         let poll_interval = Duration::from_millis(cfg.poll_interval_ms);
         loop {
             tokio::time::sleep(poll_interval).await;
-
-            // Drain everything available. The three outcomes are distinct:
-            //   Ok(Some) -> a record to process
-            //   Ok(None) -> caught up with the writer; poll again later
-            //   Err      -> corrupt/incompatible trail or I/O failure: stop
-            let mut batch_count = 0u64;
-            loop {
-                let record = match reader.next_record() {
-                    Ok(Some(record)) => record,
-                    Ok(None) => break,
-                    Err(e) => {
-                        let c = reader.cursor();
-                        return Err(anyhow::Error::new(e).context(format!(
-                            "consumer '{id}' cannot read the trail at segment {} offset {} \
-                             (last applied LSN {})",
-                            c.segment_id, c.byte_offset, c.last_applied_lsn
-                        )));
+            // Drain everything durable, then commit once for the batch.
+            let mut last_unit = None;
+            while let Some(unit) = reader.next_unit().with_context(|| {
+                format!(
+                    "consumer '{id}' cannot read the trail after LSN {}",
+                    reader.cursor().last_lsn
+                )
+            })? {
+                for record in unit.records() {
+                    match record.decode()? {
+                        RecordBody::TableSchema { table_ref, schema } => {
+                            tables.insert(table_ref, schema);
+                        }
+                        RecordBody::Change { table_ref, change } => {
+                            let table = tables.get(&table_ref).with_context(|| {
+                                format!(
+                                    "LSN {}: change refers to table_ref {table_ref}, whose \
+                                     schema is not in the trail",
+                                    record.lsn
+                                )
+                            })?;
+                            let name = format!("{}.{}", table.schema, table.table);
+                            let text = match &change {
+                                RowChange::Insert { after } => {
+                                    format!("INSERT {name} {}", format_image(table, after))
+                                }
+                                RowChange::Update { after, .. } => {
+                                    format!("UPDATE {name} {}", format_image(table, after))
+                                }
+                                RowChange::Delete { before } => {
+                                    format!("DELETE {name} {}", format_image(table, before))
+                                }
+                            };
+                            info!("🎯 [{id}] LSN {}: {text}", record.lsn);
+                        }
+                        RecordBody::Ddl { query, .. } => {
+                            info!("🎯 [{id}] LSN {}: DDL {query}", record.lsn)
+                        }
+                        _ => {}
                     }
-                };
-                batch_count += 1;
-                tracing::info!(
-                    "🎯 [Target Consumer '{}'] Consumed LSN #{} | Type: {:?}",
-                    id,
-                    record.lsn,
-                    record.record_type
-                );
+                }
+                last_unit = Some(unit);
             }
-
-            if batch_count > 0 {
+            if let Some(unit) = last_unit {
                 reader
-                    .commit_cursor()
-                    .with_context(|| format!("consumer '{id}' failed to persist its cursor"))?;
-                tracing::debug!(
-                    "🎯 [Target Consumer '{}'] Cursor committed at LSN #{}",
-                    id,
-                    reader.cursor().last_applied_lsn
-                );
+                    .commit(&unit)
+                    .with_context(|| format!("consumer '{id}' failed to save its cursor"))?;
             }
         }
     })
