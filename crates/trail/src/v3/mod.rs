@@ -4,7 +4,10 @@
 //! steps land; step 5 switches capture over, removes CDC2 and moves these
 //! types to the crate root.
 
+pub mod reader;
 pub mod writer;
+
+pub use reader::{Cursor, Record, TrailReader, Unit, CONSUMERS_DIR};
 
 pub use writer::{
     RecoveryReport, SyncPolicy, TrailWriter, UnitBuilder, UnitInfo, WriterOptions,

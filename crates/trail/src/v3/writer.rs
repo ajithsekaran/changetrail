@@ -673,7 +673,7 @@ fn reject_cdc2(dir: &Path) -> Result<()> {
 }
 
 /// Ids of the v3 segment files in `dir`, sorted.
-fn list_segments(dir: &Path) -> Result<Vec<u64>> {
+pub(crate) fn list_segments(dir: &Path) -> Result<Vec<u64>> {
     let mut ids: Vec<u64> = read_dir(dir)?
         .into_iter()
         .filter_map(|e| parse_segment_file_name(&e.file_name().to_string_lossy()))
@@ -688,11 +688,11 @@ fn read_dir(dir: &Path) -> Result<Vec<fs::DirEntry>> {
         .map_err(|e| TrailError::Storage(format!("cannot list {}: {e}", dir.display())))
 }
 
-fn segment_path(dir: &Path, id: u64) -> PathBuf {
+pub(crate) fn segment_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(segment_file_name(id))
 }
 
-fn read_segment_header(path: &Path) -> Result<SegmentHeader> {
+pub(crate) fn read_segment_header(path: &Path) -> Result<SegmentHeader> {
     let file = File::open(path)
         .map_err(|e| TrailError::Storage(format!("cannot open {}: {e}", path.display())))?;
     let mut bytes = Vec::with_capacity(SEGMENT_HEADER_LEN);

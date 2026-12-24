@@ -252,9 +252,13 @@ while let Some(tx) = reader.next_transaction()? {       // only up to the durabl
 }
 ```
 
+The sketch above is the record-layer API that step 5 builds. Underneath it, the storage-level reader built in step 4 (`v3::TrailReader`) works with raw units: `next_unit()` returns a whole unit of `(record type, LSN, body)` records, `commit(&unit)` saves the cursor, and `for_each_record_before_position` lets the record layer rebuild its schema cache from the current segment's preamble after a restart.
+
 - The reader returns **whole transactions**. A cursor can only point to the end of a transaction, so B4 becomes impossible to express in code, not just discouraged.
-- For transactions too large to hold in memory, `next_transaction` returns a *streaming* view that reads changes from disk one by one. It uses less memory, and the API is the same.
-- Each cursor records `{trail_id, segment_id, offset, lsn}` plus a CRC.
+- For transactions too large to hold in memory, `next_transaction` will return a *streaming* view that reads changes from disk one by one. It uses less memory, and the API is the same. *(Deferred from step 4 to the large-transaction spill work: until capture can spill, every unit was in capture's memory anyway.)*
+- Each cursor records `{trail_id, segment_id, offset, lsn}` plus a CRC, in a 64-byte file `consumers/<id>.cursor` written with `write_atomic`. Consumer ids are limited to ASCII letters, digits, `_` and `-` (at most 64), because they name a file: `../x` must not escape the trail directory.
+- `commit` accepts only a unit this reader has returned that isn't behind the cursor. Committing every N units is fine.
+- A cursor can be ahead of `HEAD` after a power loss, because `HEAD` is never fsynced. The reader then reports "nothing new" until the writer restarts and republishes `HEAD`; this is not an error.
 - When a reader opens, it checks that the record ending just before its cursor has the expected `lsn`. A cursor that doesn't fit the trail is an error, never a silent jump to some other place.
 
 ## 6. Migration from CDC2
@@ -286,12 +290,12 @@ The project isn't released yet, and the only CDC2 trails are on your laptop, so 
 | 1 | `codec` module: varint, str, value tags, golden + property tests. Not wired into anything yet. | P1 (format) |
 | 2 | Segment header, record frame, CRC32C, `write_atomic`, writer `LOCK`, 128 MiB default. Fixes that also apply to the current CDC2 code land now: the lock, `write_atomic` for the cursor and checkpoint, the LSN gap, the directory fsync, and making a checkpoint failure stop capture (B1, done early because it was a one-line change). CDC2 records keep their IEEE CRC until step 3 replaces them, because changing it would make existing CDC2 files unreadable. | B1, B2, B5, B8, B9 |
 | 3 | Writer: unit-atomic append (`END_OF_UNIT` flag), recovery to the last complete unit (truncating only beyond `HEAD`), mid-file corruption fatal, `HEAD` watermark, truncate-at-every-byte test, writer refuses further writes after a failed one, `every_record` removed | P5, B3, B10 |
-| 4 | Reader: watermark-bounded `next_transaction` / `commit`, cursor checks, schema preamble | B4 |
+| 4 | Reader: watermark-bounded `next_unit` / `commit`, cursor checks, schema-preamble replay, concurrency test | B4 |
 | 5 | Capture: `TableSchema` from `TABLE_MAP` fingerprints, ordered `Image`s, `SourceInfo`, resume from trail, `Position` records, `start_position`, remove `checkpoint.json` | P2, P3, P4, B1, B6, B7 |
 | 6 | `changetrail trail dump` (JSON lines, for humans and debugging) and `changetrail trail verify` | (operations) |
 | 7 | `docs/learning/03-trail-format-v3.md`, knowledge-base update, README limits | (docs) |
 
-Steps 2–4 replace the internals of the `changetrail-storage` crate. Step 5 is the first point where the program behaves differently. The demo consumer moves to the new reader API in step 4.
+Steps 2–4 replace the internals of the `changetrail-storage` crate. Step 5 is the first point where the program behaves differently. The demo consumer moves to the new reader in step 5, because it reads what capture writes, and capture writes CDC2 until then.
 
 ## 10. Decisions (formerly open questions)
 
