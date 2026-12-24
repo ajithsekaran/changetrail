@@ -70,6 +70,8 @@ The rule: **a frame of exactly `0xFFFFFF` bytes always means "more follows"**. S
 
 ## 5. Still open (found, not yet fixed)
 
+> **Update 2026-12-24:** all three items below are resolved by trail format v3. See [03 — Trail format v3](03-trail-format-v3.md).
+
 | Issue | Evidence | Plan |
 |---|---|---|
 | **Values over about 32 MiB cannot be captured.** Trail payloads are JSON with binary data as hex, so a value takes about twice its size on disk, and records are capped at 64 MiB | Live: a 40 MiB `LONGBLOB` stopped capture with `Trail record size 83886371 exceeds maximum allowable limit of 67108864 bytes`. A 20 MiB blob made a 42 MiB record. MySQL allows rows up to `max_allowed_packet` (≤ 1 GiB) | Trail format redesign: a binary payload encoding (raw bytes, no hex or JSON) and splitting values larger than a record limit across several records |

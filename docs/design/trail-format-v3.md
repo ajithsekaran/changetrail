@@ -1,6 +1,6 @@
 # Design proposal: trail format v3
 
-**Status:** approved 2026-12-24, with the decisions recorded in §10. It is being implemented in the steps listed in §9.
+**Status:** implemented (steps 1–7, commits `61fca5e` … this one), approved 2026-12-24 with the decisions in §10. What changed during implementation is marked *(Refined in step N)* where it happened; the story and the evidence are in [`docs/learning/03-trail-format-v3.md`](../learning/03-trail-format-v3.md).
 **Replaces:** trail format CDC2 (`crates/trail/src/record.rs`) and `checkpoint.json`.
 
 ---
@@ -252,6 +252,8 @@ Each value is a one-byte **tag** followed by its payload. Fixed sizes are used w
 The schema already gives each column's type, so why also tag every value? The tag costs one byte. In return, each value describes itself, a decoder can check it and fail clearly, and a column whose charset we can't decode can still carry `Bytes`. This matches what `RowValue` promises today.
 
 Byte for byte, a typical 10-column row takes about **4–6 times less space** than in CDC2. I'll measure the real figure on the `cdc_typetest` data and report it, instead of trusting this estimate.
+
+*(Measured in step 7: the same typical 10-column row is 662 bytes in CDC2 and 144 bytes in v3, **4.6× smaller**; a blob costs its own size plus about 40 bytes instead of exactly twice its size.)*
 
 ## 5. Reader and cursor API (what sinks will use)
 

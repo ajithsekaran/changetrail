@@ -10,10 +10,12 @@
 //!    integer, a date), never *how a particular source put it on the wire*
 //!    (MySQL's `TINY`/`INT24`/`LONGLONG`). Column width, precision, scale and
 //!    fractional-second precision belong to the column schema, not to each value.
-//! 3. **Self-describing when serialized.** Every value is written with a type
-//!    tag (`{"t":"uint","v":200}`), so reading the trail back reproduces the
-//!    exact variant. The earlier encoding wrote plain JSON values (`200`) and
-//!    lost the type on reload; see `docs/learning/01-rowvalue-and-type-fidelity.md`.
+//! 3. **Self-describing when serialized.** Every value carries its type, so
+//!    reading it back reproduces the exact variant: in the trail as a tag byte
+//!    (`changetrail-storage`'s codec), and in JSON (`changetrail trail dump`)
+//!    as `{"t":"uint","v":200}`. The first trail format wrote plain JSON values
+//!    (`200`) and lost the type on reload; see
+//!    `docs/learning/01-rowvalue-and-type-fidelity.md`.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -39,7 +41,8 @@ pub enum RowValue {
     /// Character data, decoded to UTF-8 from the column's character set.
     Text(String),
     /// Binary data (`BINARY`, `VARBINARY`, `BLOB`, `GEOMETRY` WKB, and character
-    /// data in a charset we cannot yet decode losslessly). Serialized as hex.
+    /// data in a charset we cannot yet decode losslessly). Raw in the trail; hex
+    /// in JSON.
     Bytes(#[serde(with = "hex_bytes")] Vec<u8>),
     /// Calendar date. May be a MySQL zero date (`0000-00-00`).
     Date(Date),
