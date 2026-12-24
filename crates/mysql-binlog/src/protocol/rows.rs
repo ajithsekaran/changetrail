@@ -290,7 +290,7 @@ fn blob<'a>(r: &mut ByteReader<'a>, meta: u16) -> Result<&'a [u8]> {
 
 /// CHAR's max byte length is split across both metadata bytes: the low 8 bits
 /// in byte 1, and bits 8–9 stored *inverted* in bits 4–5 of byte 0.
-fn string_max_len(meta: u16) -> usize {
+pub(crate) fn string_max_len(meta: u16) -> usize {
     let b0 = (meta >> 8) as usize;
     let b1 = (meta & 0xFF) as usize;
     (((b0 & 0x30) ^ 0x30) << 4) | b1
@@ -348,7 +348,7 @@ fn set_members(col: &TableColumn, bits: u64) -> Result<Vec<String>> {
 
 // ── temporal types ────────────────────────────────────────────────────────
 
-fn fsp(meta: u16) -> Result<usize> {
+pub(crate) fn fsp(meta: u16) -> Result<usize> {
     if meta > 6 {
         return Err(MySqlError::ProtocolViolation(format!(
             "fractional-second precision {meta} out of range"

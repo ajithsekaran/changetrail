@@ -271,7 +271,13 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn error_at(&self, offset: usize, reason: impl Into<String>) -> DecodeError {
+    /// An error at the current position, for checks made by callers.
+    pub fn error(&self, reason: impl Into<String>) -> DecodeError {
+        self.error_at(self.pos, reason)
+    }
+
+    /// An error at `offset` (e.g. where the item being checked started).
+    pub fn error_at(&self, offset: usize, reason: impl Into<String>) -> DecodeError {
         DecodeError {
             offset,
             reason: reason.into(),
@@ -298,6 +304,11 @@ impl<'a> Decoder<'a> {
         let slice = self.take(N, what)?;
         // `take` returned exactly N bytes, so this conversion can't fail.
         Ok(slice.try_into().expect("take returned N bytes"))
+    }
+
+    /// The next `n` bytes, as they are.
+    pub fn raw(&mut self, n: usize) -> DecodeResult<&'a [u8]> {
+        self.take(n, "raw bytes")
     }
 
     pub fn u8(&mut self) -> DecodeResult<u8> {
@@ -664,64 +675,9 @@ mod tests {
 
     mod props {
         use super::*;
+        use crate::testutil::row_value;
         use proptest::collection::vec;
         use proptest::prelude::*;
-
-        fn date() -> impl Strategy<Value = Date> {
-            (any::<u16>(), any::<u8>(), any::<u8>()).prop_map(|(year, month, day)| Date {
-                year,
-                month,
-                day,
-            })
-        }
-
-        /// Any `RowValue`, including values MySQL itself can't produce
-        /// (month 200, NaN floats): the codec must carry whatever it is given.
-        fn row_value() -> impl Strategy<Value = RowValue> {
-            prop_oneof![
-                Just(RowValue::Null),
-                any::<i64>().prop_map(RowValue::Int),
-                any::<u64>().prop_map(RowValue::UInt),
-                any::<u32>().prop_map(|b| RowValue::Float(f32::from_bits(b))),
-                any::<u64>().prop_map(|b| RowValue::Double(f64::from_bits(b))),
-                any::<String>().prop_map(RowValue::Decimal),
-                any::<String>().prop_map(RowValue::Text),
-                vec(any::<u8>(), 0..300).prop_map(RowValue::Bytes),
-                date().prop_map(RowValue::Date),
-                (
-                    any::<bool>(),
-                    any::<u32>(),
-                    any::<u8>(),
-                    any::<u8>(),
-                    any::<u32>()
-                )
-                    .prop_map(|(negative, hours, minutes, seconds, micros)| {
-                        RowValue::Time(Time {
-                            negative,
-                            hours,
-                            minutes,
-                            seconds,
-                            micros,
-                        })
-                    }),
-                (date(), any::<u8>(), any::<u8>(), any::<u8>(), any::<u32>()).prop_map(
-                    |(date, hour, minute, second, micros)| RowValue::DateTime(DateTime {
-                        date,
-                        hour,
-                        minute,
-                        second,
-                        micros,
-                    })
-                ),
-                (any::<i64>(), any::<u32>())
-                    .prop_map(|(secs, micros)| RowValue::Timestamp(Timestamp { secs, micros })),
-                any::<u16>().prop_map(RowValue::Year),
-                any::<String>().prop_map(RowValue::Enum),
-                vec(any::<String>(), 0..8).prop_map(RowValue::Set),
-                any::<u64>().prop_map(RowValue::Bit),
-                any::<String>().prop_map(RowValue::Json),
-            ]
-        }
 
         proptest! {
             #[test]

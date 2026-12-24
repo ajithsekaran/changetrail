@@ -6,4 +6,5 @@ pub mod json;
 pub mod packets;
 pub mod reader;
 pub mod rows;
+pub mod schema;
 pub mod table_map;

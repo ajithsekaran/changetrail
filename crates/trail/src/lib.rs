@@ -15,6 +15,8 @@ pub mod reader;
 pub mod record;
 pub mod scan;
 pub mod segment;
+#[cfg(test)]
+mod testutil;
 pub mod v3;
 pub mod writer;
 

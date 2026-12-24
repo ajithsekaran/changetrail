@@ -5,9 +5,11 @@
 //! types to the crate root.
 
 pub mod reader;
+pub mod record;
 pub mod writer;
 
 pub use reader::{Cursor, Record, TrailReader, Unit, CONSUMERS_DIR};
+pub use record::{record_type, Gtid, Image, RecordBody, RowChange, SourcePos};
 
 pub use writer::{
     RecoveryReport, SyncPolicy, TrailWriter, UnitBuilder, UnitInfo, WriterOptions,

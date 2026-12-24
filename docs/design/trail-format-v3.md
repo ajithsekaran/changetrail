@@ -205,13 +205,23 @@ An unknown record type is reported as **incompatible** (`TrailError::Incompatibl
 
 ```text
 SourcePos   = binlog_file: str, binlog_pos: u64, gtid_set: OptStr   (gtid_set is filled in by the GTID step)
+OptStr      = u8 present(0/1) [, str]
 OptGtid     = u8 present(0/1) [, server_uuid: 16 bytes, gno: u64]
-Image       = column_count: varint, present_bitmap: ceil(column_count/8) bytes, value × (number of set bits)
-TableSchema = table_ref: u32, schema: str, table: str, fingerprint: u64,
+Image       = column_count: varint, present_bitmap: ceil(column_count/8) bytes
+              (bit i%8 of byte i/8 = column i; unused high bits 0), value × (number of set bits)
+TableSchema = table_ref: u32, schema: str, table: str,
               column_count: varint, column × column_count, pk: varint count + varint column indexes
-column      = name: str, mysql_type: u8, type_meta: u16, flags: u8 (bit0 unsigned, bit1 nullable),
-              charset: u16, labels: varint count + str × count   (ENUM/SET labels, otherwise 0)
+column      = name: str, flags: u8 (bit0 nullable, bit1 invisible), type: ColumnType,
+              source_code: u8, source_meta: u16, source_collation: varint (0 = none)
+ColumnType  = tag: u8, then per tag:
+              1 Int (bytes: u8, unsigned: u8)   2 Float   3 Double   4 Decimal (precision: u8, scale: u8)
+              5 Text (max_bytes: varint)   6 Bytes (max_bytes: varint, fixed: u8)   7 Date
+              8 Time (fsp: u8)   9 DateTime (fsp: u8)   10 Timestamp (fsp: u8)   11 Year
+              12 Enum (labels)   13 Set (labels)   14 Bit (bits: u8)   15 Json   16 Geometry
+labels      = varint count, str × count
 ```
+
+*(Refined in step 5a.)* `TableSchema` stores the **source-neutral** `ColumnType` from `changetrail-core` (decision Q2), so a sink never needs MySQL type codes. The type follows how values are stored: character data in a charset that can't be decoded losslessly is `Bytes`, because its values are. The raw MySQL type code, metadata word and collation are kept next to it for diagnostics only. The earlier `fingerprint` field is gone: capture detects a schema change by comparing whole `TableSchema` values, also after a restart, when they are rebuilt from the trail, so a stored hash would only add a way to disagree.
 
 ### 4.4 Value encoding (replaces the JSON `{"t":..,"v":..}` form)
 
@@ -291,7 +301,8 @@ The project isn't released yet, and the only CDC2 trails are on your laptop, so 
 | 2 | Segment header, record frame, CRC32C, `write_atomic`, writer `LOCK`, 128 MiB default. Fixes that also apply to the current CDC2 code land now: the lock, `write_atomic` for the cursor and checkpoint, the LSN gap, the directory fsync, and making a checkpoint failure stop capture (B1, done early because it was a one-line change). CDC2 records keep their IEEE CRC until step 3 replaces them, because changing it would make existing CDC2 files unreadable. | B1, B2, B5, B8, B9 |
 | 3 | Writer: unit-atomic append (`END_OF_UNIT` flag), recovery to the last complete unit (truncating only beyond `HEAD`), mid-file corruption fatal, `HEAD` watermark, truncate-at-every-byte test, writer refuses further writes after a failed one, `every_record` removed | P5, B3, B10 |
 | 4 | Reader: watermark-bounded `next_unit` / `commit`, cursor checks, schema-preamble replay, concurrency test | B4 |
-| 5 | Capture: `TableSchema` from `TABLE_MAP` fingerprints, ordered `Image`s, `SourceInfo`, resume from trail, `Position` records, `start_position`, remove `checkpoint.json` | P2, P3, P4, B1, B6, B7 |
+| 5a | Record layer: typed record bodies (§4.3), source-neutral column types in `changetrail-core`, the MySQL → neutral type mapping (checked against the row decoder), typed `add_record` / `commit_record` / `Record::decode`. Not yet used by the program | P2, P3 (format) |
+| 5b | Capture switches to v3: `TableSchema` on change, ordered `Image`s, `SourceInfo` + `server_uuid` check, resume from the trail, `Position` records, `start_position`, open the trail before connecting to MySQL; demo consumer on the v3 reader; CDC2 code and `checkpoint.json` removed | P2, P3, P4, B6, B7 |
 | 6 | `changetrail trail dump` (JSON lines, for humans and debugging) and `changetrail trail verify` | (operations) |
 | 7 | `docs/learning/03-trail-format-v3.md`, knowledge-base update, README limits | (docs) |
 
