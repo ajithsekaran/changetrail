@@ -19,6 +19,7 @@ pub mod segment;
 pub mod tail;
 #[cfg(test)]
 mod testutil;
+pub mod verify;
 pub mod writer;
 
 pub use crc::crc32c;
@@ -29,6 +30,7 @@ pub use reader::{Cursor, Record, TrailReader, Unit, CONSUMERS_DIR};
 pub use record::{encode_change, record_type, Gtid, Image, RecordBody, RowChange, SourcePos};
 pub use segment::{SegmentHeader, TrailId};
 pub use tail::{read_tail, SourceInfo, TrailTail};
+pub use verify::{verify, Problem, VerifyReport};
 pub use writer::{
     RecoveryReport, SyncPolicy, TrailWriter, UnitBuilder, UnitInfo, WriterOptions,
     DEFAULT_MAX_SEGMENT_SIZE,

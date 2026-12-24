@@ -187,6 +187,9 @@ pub struct TrailReader {
     file: File,
     /// Last `HEAD` state read; refreshed when the reader reaches it.
     head: HeadState,
+    /// Opened with [`TrailReader::open_from_start`]: no cursor file, and
+    /// `commit` is refused.
+    read_only: bool,
 }
 
 impl TrailReader {
@@ -199,27 +202,10 @@ impl TrailReader {
     pub fn open(dir: impl Into<PathBuf>, consumer_id: &str) -> Result<Self> {
         let dir = dir.into();
         validate_consumer_id(consumer_id)?;
-        let head = read_head(&dir)?.ok_or_else(|| {
-            TrailError::Storage(format!(
-                "no trail in {}: HEAD is missing (has capture run yet?)",
-                dir.display()
-            ))
-        })?;
-
+        let head = require_head(&dir)?;
         let cursor = match load_cursor(&dir, consumer_id)? {
             Some(c) => c,
-            None => {
-                let first = *list_segments(&dir)?.first().ok_or_else(|| {
-                    TrailError::Corrupt(format!("{}: HEAD exists but no segments", dir.display()))
-                })?;
-                let header = read_segment_header(&segment_path(&dir, first))?;
-                Cursor {
-                    trail_id: header.trail_id,
-                    segment_id: first,
-                    offset: HEADER_LEN,
-                    last_lsn: header.first_lsn - 1,
-                }
-            }
+            None => start_of_trail(&dir)?,
         };
         if cursor.trail_id != head.trail_id {
             return Err(TrailError::Incompatible(format!(
@@ -243,6 +229,36 @@ impl TrailReader {
             pos: cursor,
             file,
             head,
+            read_only: false,
+        })
+    }
+
+    /// Opens the trail in `dir` at its oldest segment without any cursor:
+    /// for tools that inspect a trail (`changetrail trail dump`). Nothing is
+    /// written, so it never disturbs a consumer; [`commit`](Self::commit)
+    /// is refused.
+    pub fn open_from_start(dir: impl Into<PathBuf>) -> Result<Self> {
+        let dir = dir.into();
+        let head = require_head(&dir)?;
+        let cursor = start_of_trail(&dir)?;
+        if cursor.trail_id != head.trail_id {
+            return Err(TrailError::Corrupt(format!(
+                "{}: HEAD belongs to trail {}, the oldest segment to {}",
+                dir.display(),
+                head.trail_id,
+                cursor.trail_id
+            )));
+        }
+        let (file, _) = open_segment(&dir, cursor.segment_id, head.trail_id)?;
+        Ok(Self {
+            dir,
+            consumer_id: String::new(),
+            trail_id: head.trail_id,
+            committed: cursor,
+            pos: cursor,
+            file,
+            head,
+            read_only: true,
         })
     }
 
@@ -273,6 +289,11 @@ impl TrailReader {
     /// the current cursor. Committing only every few units is fine; after a
     /// restart, reading resumes after the last committed one.
     pub fn commit(&mut self, unit: &Unit) -> Result<()> {
+        if self.read_only {
+            return Err(TrailError::Storage(
+                "this reader was opened without a cursor (open_from_start); it can't commit".into(),
+            ));
+        }
         if unit.last_lsn() < self.committed.last_lsn || unit.last_lsn() > self.pos.last_lsn {
             return Err(TrailError::Storage(format!(
                 "consumer '{}': cannot commit the unit ending at LSN {}: the cursor is at \
@@ -478,6 +499,29 @@ fn read_frame(file: &mut File, path: &Path, offset: u64, end: u64) -> Result<Rea
     })
 }
 
+fn require_head(dir: &Path) -> Result<HeadState> {
+    read_head(dir)?.ok_or_else(|| {
+        TrailError::Storage(format!(
+            "no trail in {}: HEAD is missing (has capture run yet?)",
+            dir.display()
+        ))
+    })
+}
+
+/// A cursor at the very start of the oldest segment.
+fn start_of_trail(dir: &Path) -> Result<Cursor> {
+    let first = *list_segments(dir)?.first().ok_or_else(|| {
+        TrailError::Corrupt(format!("{}: HEAD exists but no segments", dir.display()))
+    })?;
+    let header = read_segment_header(&segment_path(dir, first))?;
+    Ok(Cursor {
+        trail_id: header.trail_id,
+        segment_id: first,
+        offset: HEADER_LEN,
+        last_lsn: header.first_lsn - 1,
+    })
+}
+
 /// Opens segment `id` and checks it belongs to `trail_id`.
 fn open_segment(dir: &Path, id: u64, trail_id: TrailId) -> Result<(File, SegmentHeader)> {
     let path = segment_path(dir, id);
@@ -542,7 +586,14 @@ fn verify_cursor(
             ScanStep::Frame(_) => {
                 return Err(mismatch("the offset is inside a frame".into()));
             }
-            _ => return Err(mismatch("the segment ends before the offset".into())),
+            ScanStep::Corrupt { offset, error } => {
+                return Err(mismatch(format!(
+                    "the frame at offset {offset}, before the cursor, is damaged: {error}"
+                )));
+            }
+            ScanStep::End | ScanStep::Incomplete { .. } => {
+                return Err(mismatch("the segment ends before the offset".into()))
+            }
         }
     }
 }

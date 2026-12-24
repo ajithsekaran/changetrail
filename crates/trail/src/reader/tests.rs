@@ -440,3 +440,52 @@ fn a_reader_running_alongside_the_writer_sees_every_unit_once_in_order() {
     assert!(r.next_unit().unwrap().is_none());
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn open_from_start_reads_everything_and_writes_nothing() {
+    let dir = test_dir("from_start");
+    let mut w = writer(&dir);
+    write_tx(&mut w, 1, 1);
+    write_tx(&mut w, 2, 0);
+    // A real consumer has moved on; the tool must not care or interfere.
+    let mut consumer = TrailReader::open(&dir, "c1").unwrap();
+    let first = consumer.next_unit().unwrap().unwrap();
+    consumer.commit(&first).unwrap();
+
+    let mut tool = TrailReader::open_from_start(&dir).unwrap();
+    let units = drain(&mut tool);
+    assert_eq!(units.len(), 2);
+    assert_eq!(units[0].first_lsn(), 1);
+    let err = tool.commit(&units[1]).unwrap_err();
+    assert!(err.to_string().contains("can't commit"), "{err}");
+
+    let cursors: Vec<_> = fs::read_dir(dir.join(CONSUMERS_DIR)).unwrap().collect();
+    assert_eq!(cursors.len(), 1, "only c1's cursor exists");
+    assert_eq!(TrailReader::open(&dir, "c1").unwrap().cursor().last_lsn, 3);
+    drop(w);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_cursor_behind_a_damaged_frame_says_so() {
+    let dir = test_dir("cursor_damaged");
+    let mut w = writer(&dir);
+    let first = write_tx(&mut w, 1, 0);
+    write_tx(&mut w, 2, 0);
+    let mut r = TrailReader::open(&dir, "c1").unwrap();
+    let units = drain(&mut r);
+    r.commit(&units[1]).unwrap();
+    drop((r, w));
+    let path = segment_path(&dir, 1);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[(first.offset + 17) as usize] ^= 0x01;
+    fs::write(&path, bytes).unwrap();
+    let err = TrailReader::open(&dir, "c1").err().unwrap();
+    assert!(
+        err.to_string()
+            .contains(&format!("frame at offset {}", first.offset)),
+        "{err}"
+    );
+    assert!(err.to_string().contains("is damaged"), "{err}");
+    fs::remove_dir_all(&dir).unwrap();
+}

@@ -1,4 +1,5 @@
 mod config;
+mod trail_cmd;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -47,14 +48,60 @@ enum Command {
     Capture,
     /// Load and validate the configuration, print it (secrets redacted) and exit.
     CheckConfig,
+    /// Inspect a trail (read-only; safe while capture is running).
+    #[command(subcommand)]
+    Trail(TrailCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum TrailCommand {
+    /// Print every durable record as one JSON object per line.
+    Dump {
+        /// Trail directory (default: `trail.dir` from the configuration).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Skip records with a lower LSN.
+        #[arg(long, default_value_t = 0)]
+        from_lsn: u64,
+        /// Stop after this many records.
+        #[arg(long)]
+        limit: Option<u64>,
+    },
+    /// Check the trail's integrity and consistency; exits with 1 on problems.
+    Verify {
+        /// Trail directory (default: `trail.dir` from the configuration).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Command::Trail(cmd) = &cli.command {
+        // Trail tools need only the directory; with --dir, no config at all.
+        let trail_dir = |dir: &Option<PathBuf>| -> anyhow::Result<PathBuf> {
+            match dir {
+                Some(d) => Ok(d.clone()),
+                None => Ok(Config::load(&cli.config)
+                    .context("no --dir given, so the trail directory comes from the configuration")?
+                    .trail
+                    .dir),
+            }
+        };
+        return match cmd {
+            TrailCommand::Dump {
+                dir,
+                from_lsn,
+                limit,
+            } => trail_cmd::dump(&trail_dir(dir)?, *from_lsn, *limit),
+            TrailCommand::Verify { dir } => trail_cmd::verify_cmd(&trail_dir(dir)?),
+        };
+    }
     let config = Config::load(&cli.config)?;
 
     match cli.command {
+        Command::Trail(_) => unreachable!("handled above"),
         Command::CheckConfig => {
             let rendered = toml::to_string_pretty(&config).context("rendering configuration")?;
             println!("# Resolved configuration from '{}'", cli.config.display());
