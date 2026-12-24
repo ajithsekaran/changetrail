@@ -4,6 +4,7 @@
 //! number of downstream consumers read them independently via [`TrailReader`],
 //! each persisting its own [`ConsumerCursor`].
 
+pub mod codec;
 pub mod crc;
 pub mod error;
 pub mod reader;
